@@ -21,7 +21,7 @@ impl TestSummary {
     /// Phase 0 stub: test execution is not implemented yet, so the summary is
     /// always empty.
     #[must_use]
-    pub fn collect(_session: &Session) -> Self {
+    pub fn collect(_session: &Session<'_>) -> Self {
         Self::default()
     }
 }

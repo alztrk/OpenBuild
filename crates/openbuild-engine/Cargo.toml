@@ -11,11 +11,10 @@ workspace = true
 
 [dependencies]
 openbuild-buildscript.workspace = true
-openbuild-cas.workspace = true
 openbuild-manifest.workspace = true
-openbuild-pkg.workspace = true
 openbuild-resolve.workspace = true
 openbuild-toolchain.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 semver.workspace = true

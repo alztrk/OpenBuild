@@ -29,7 +29,8 @@ pub struct PackageKey {
 
 impl PackageKey {
     /// Identity of a local package.
-    pub(crate) fn local(package: &Package) -> Self {
+    #[must_use]
+    pub fn local(package: &Package) -> Self {
         Self {
             name: package.name.clone(),
             version: Some(package.version.clone()),
@@ -220,6 +221,19 @@ pub fn compose_lockfile(
         version: 4,
         packages: packages.into_values().collect(),
     }
+}
+
+/// Loads every local package reachable from the workspace members (the
+/// members themselves plus their path dependencies), sorted by identity.
+///
+/// # Errors
+///
+/// Returns an error when a path dependency cannot be loaded or two packages
+/// share an identity.
+pub fn workspace_packages(workspace: &Workspace) -> Result<Vec<Package>, ResolveError> {
+    let local = LocalPackages::collect(workspace)?;
+
+    Ok(local.packages.into_values().collect())
 }
 
 /// Collects registry requirements reachable from the workspace.

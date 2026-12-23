@@ -20,4 +20,5 @@ pub use registry::{
 };
 pub use resolution::{
     PackageKey, Resolution, ResolvedPackage, compose_lockfile, registry_requirements, resolve,
+    workspace_packages,
 };

@@ -14,9 +14,11 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+openbuild-engine.workspace = true
 openbuild-manifest.workspace = true
 openbuild-pkg.workspace = true
 openbuild-resolve.workspace = true
+openbuild-toolchain.workspace = true
 
 [dev-dependencies]
 semver.workspace = true

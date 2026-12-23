@@ -30,11 +30,11 @@ impl ProjectInfo {
 
     /// Describes a build session for editor clients.
     #[must_use]
-    pub fn from_session(session: &Session) -> Self {
-        Self::new(
-            session.package.name.as_str(),
-            session.package.version.to_string(),
-        )
+    pub fn from_session(session: &Session<'_>) -> Self {
+        match session.workspace.packages.first() {
+            Some(package) => Self::new(package.name.as_str(), package.version.to_string()),
+            None => Self::new("workspace", "0.0.0"),
+        }
     }
 }
 

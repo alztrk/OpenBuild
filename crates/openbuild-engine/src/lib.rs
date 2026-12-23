@@ -269,6 +269,7 @@ impl<'a> Session<'a> {
 #[derive(Debug, Clone)]
 pub struct BuildPlan {
     units: Vec<Unit>,
+    full_build: BTreeSet<PackageKey>,
     profile: Profile,
     target_dir: PathBuf,
 }
@@ -301,7 +302,20 @@ impl BuildPlan {
             }
         }
 
+        // Build scripts run with their package root as the working directory,
+        // so every path handed to them (OUT_DIR, artifacts) must be absolute.
         let target_dir = target_dir.into();
+        let target_dir = if target_dir.is_absolute() {
+            target_dir
+        } else {
+            std::env::current_dir()
+                .map_err(|source| BuildError::Io {
+                    path: target_dir.clone(),
+                    source,
+                })?
+                .join(target_dir)
+        };
+
         let order = topological_order(&packages, resolution)?;
         let features = feature_sets(&packages, resolution);
         let bin_dir = target_dir.join(profile.directory());
@@ -428,6 +442,7 @@ impl BuildPlan {
 
         Ok(Self {
             units,
+            full_build: full_build_set(&packages, resolution),
             profile,
             target_dir,
         })
@@ -556,8 +571,10 @@ impl BuildPlan {
         out_dir: Option<&Path>,
         mode: BuildMode,
     ) -> Result<Option<PathBuf>, BuildError> {
-        // Build scripts always run as real binaries, even during `check`.
-        let mode = if unit.crate_type == CrateType::BuildScript {
+        // Build scripts run as real binaries and proc-macros are loaded by
+        // their dependents, so they and their dependencies are fully built
+        // even during `check`.
+        let mode = if self.full_build.contains(&unit.package) {
             BuildMode::Build
         } else {
             mode
@@ -1128,6 +1145,42 @@ fn version_stamp(key: &PackageKey) -> String {
         || "0".to_owned(),
         |version| version.to_string().replace('.', "_"),
     )
+}
+
+/// Packages that must be fully built even when only type-checking.
+///
+/// Build scripts are executed and proc-macros are loaded by their dependents,
+/// which requires real artifacts and MIR for everything they link against.
+fn full_build_set(
+    packages: &BTreeMap<PackageKey, Package>,
+    resolution: &Resolution,
+) -> BTreeSet<PackageKey> {
+    let mut full: BTreeSet<PackageKey> = packages
+        .iter()
+        .filter(|(_, package)| {
+            package.targets.iter().any(|target| {
+                matches!(target.kind, TargetKind::BuildScript | TargetKind::ProcMacro)
+            })
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+
+    let mut queue: Vec<PackageKey> = full.iter().cloned().collect();
+    while let Some(key) = queue.pop() {
+        let dependencies = resolution
+            .packages
+            .get(&key)
+            .into_iter()
+            .flat_map(|package| package.dependencies.iter().cloned());
+
+        for dependency in dependencies {
+            if packages.contains_key(&dependency) && full.insert(dependency.clone()) {
+                queue.push(dependency);
+            }
+        }
+    }
+
+    full
 }
 
 /// Orders packages so every package comes after its dependencies.

@@ -377,11 +377,11 @@ pub(crate) fn parse_dep_info(contents: &str) -> Vec<PathBuf> {
         let mut chars = rest.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch == '\\' {
-                if let Some(&next) = chars.peek() {
-                    if next == ' ' || next == '\\' || next == '#' || next == ':' {
-                        current.push(chars.next().unwrap_or(ch));
-                        continue;
-                    }
+                if let Some(&next) = chars.peek()
+                    && matches!(next, ' ' | '\\' | '#' | ':')
+                {
+                    current.push(chars.next().unwrap_or(ch));
+                    continue;
                 }
                 current.push(ch);
             } else if ch.is_whitespace() {
@@ -480,10 +480,10 @@ pub(crate) fn hash_path(path: &Path) -> io::Result<String> {
             update_str(&mut hasher, &entry.file_name().to_string_lossy());
             if let Ok(entry_meta) = entry.metadata() {
                 update_str(&mut hasher, &entry_meta.len().to_string());
-                if let Ok(modified) = entry_meta.modified() {
-                    if let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH) {
-                        update_str(&mut hasher, &duration.as_nanos().to_string());
-                    }
+                if let Ok(modified) = entry_meta.modified()
+                    && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+                {
+                    update_str(&mut hasher, &duration.as_nanos().to_string());
                 }
             }
         }

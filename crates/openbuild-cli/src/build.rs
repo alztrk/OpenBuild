@@ -1,6 +1,6 @@
 //! The `build` subcommand.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use openbuild_engine::{BuildPlan, Profile};
@@ -16,6 +16,7 @@ Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
   --target <TRIPLE>       Target triple (only the host is supported so far)
   --release               Build with optimizations
+  --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of parallel jobs (default: available CPUs)
   -h, --help              Print this help";
 
@@ -30,6 +31,8 @@ pub struct BuildOptions {
     pub target: Option<String>,
     /// Maximum number of parallel jobs.
     pub jobs: Option<usize>,
+    /// Artifact directory override.
+    pub target_dir: Option<PathBuf>,
 }
 
 impl Default for BuildOptions {
@@ -39,6 +42,7 @@ impl Default for BuildOptions {
             release: false,
             target: None,
             jobs: None,
+            target_dir: None,
         }
     }
 }
@@ -51,6 +55,7 @@ Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
   --target <TRIPLE>       Target triple (only the host is supported so far)
   --release               Check with the release profile
+  --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of parallel jobs (default: available CPUs)
   -h, --help              Print this help";
 
@@ -108,9 +113,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Target directory for a workspace, matching Cargo's precedence:
+/// the explicit override, then `OPENBUILD_TARGET_DIR`, then
+/// `<workspace>/target`.
+#[must_use]
+pub fn target_dir(workspace: &Workspace, override_dir: Option<&Path>) -> PathBuf {
+    override_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("OPENBUILD_TARGET_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| workspace.root.join("target"))
+}
+
 /// Loads the workspace and resolves it without planning a build.
 pub fn load_session(
-    manifest_path: &std::path::Path,
+    manifest_path: &Path,
     target: Option<&str>,
 ) -> Result<(Workspace, Resolution, Toolchain, Platform), String> {
     let workspace = Workspace::load(manifest_path).map_err(|error| error.to_string())?;
@@ -154,7 +170,7 @@ pub fn prepare(options: &BuildOptions) -> Result<(BuildPlan, Toolchain), String>
         &workspace,
         &resolution,
         profile,
-        workspace.root.join("target"),
+        target_dir(&workspace, options.target_dir.as_deref()),
         &platform,
     )
     .map_err(|error| error.to_string())?;
@@ -173,6 +189,9 @@ fn parse_args(args: &[String]) -> Result<BuildOptions, String> {
             }
             "--target" => options.target = Some(next_value(&mut iter, arg)?.to_owned()),
             "--release" => options.release = true,
+            "--target-dir" => {
+                options.target_dir = Some(PathBuf::from(next_value(&mut iter, arg)?));
+            }
             "-j" | "--jobs" => {
                 let raw = next_value(&mut iter, arg)?;
                 let parsed: usize = raw

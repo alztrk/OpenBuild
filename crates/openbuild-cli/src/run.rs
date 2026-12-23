@@ -13,6 +13,7 @@ Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
   --target <TRIPLE>       Target triple (only the host is supported so far)
   --release               Build with optimizations
+  --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of parallel jobs (default: available CPUs)
   --bin <NAME>            Binary to run when the package has several
   -h, --help              Print this help
@@ -81,6 +82,9 @@ fn parse_args(args: &[String]) -> Result<RunOptions, String> {
             }
             "--target" => options.build.target = Some(next_value(&mut iter, arg)?.to_owned()),
             "--release" => options.build.release = true,
+            "--target-dir" => {
+                options.build.target_dir = Some(PathBuf::from(next_value(&mut iter, arg)?));
+            }
             "-j" | "--jobs" => {
                 let raw = next_value(&mut iter, arg)?;
                 let parsed: usize = raw

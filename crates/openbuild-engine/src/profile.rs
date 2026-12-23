@@ -88,23 +88,22 @@ impl ProfileSettings {
     }
 
     fn apply_settings(&mut self, map: &BTreeMap<String, toml_value::Value>) {
-        if let Some(value) = map.get("opt-level") {
-            if let Some(rendered) = format_opt_level(value) {
-                self.opt_level = rendered;
-            }
+        if let Some(value) = map.get("opt-level")
+            && let Some(rendered) = format_opt_level(value)
+        {
+            self.opt_level = rendered;
         }
-        if let Some(value) = map.get("debug") {
-            if let Some(rendered) = format_debuginfo(value) {
-                self.debuginfo = rendered;
-            }
+        if let Some(value) = map.get("debug")
+            && let Some(rendered) = format_debuginfo(value)
+        {
+            self.debuginfo = rendered;
         }
         if let Some(value) = map
             .get("codegen-units")
             .and_then(toml_value::Value::as_integer)
+            && let Ok(units) = u64::try_from(value)
         {
-            if let Ok(units) = u64::try_from(value) {
-                self.codegen_units = Some(units);
-            }
+            self.codegen_units = Some(units);
         }
         if let Some(value) = map.get("lto") {
             self.lto = format_lto(value);

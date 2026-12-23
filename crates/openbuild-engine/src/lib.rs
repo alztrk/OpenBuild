@@ -298,6 +298,63 @@ impl<'a> Session<'a> {
     }
 }
 
+/// Name of the lock file kept in the target directory.
+pub const TARGET_LOCK_FILE: &str = ".openbuild-lock";
+
+/// Exclusive lock on a target directory.
+///
+/// The lock is released when the value is dropped. Several Git worktrees can
+/// share one target directory (`--target-dir`); the lock serializes their
+/// builds instead of letting them corrupt each other's fingerprints.
+#[derive(Debug)]
+pub struct TargetLock {
+    // Holding the open file keeps the lock; dropping it releases the lock.
+    _file: std::fs::File,
+}
+
+impl TargetLock {
+    /// Acquires the lock, waiting if another process holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lock file cannot be created or locked.
+    pub fn acquire(target_dir: &Path) -> Result<Self, BuildError> {
+        std::fs::create_dir_all(target_dir).map_err(|source| BuildError::Io {
+            path: target_dir.to_path_buf(),
+            source,
+        })?;
+        let path = target_dir.join(TARGET_LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|source| BuildError::Io {
+                path: path.clone(),
+                source,
+            })?;
+
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                eprintln!(
+                    "openbuild: waiting for the lock on {}",
+                    target_dir.display()
+                );
+                file.lock().map_err(|source| BuildError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            }
+            Err(std::fs::TryLockError::Error(source)) => {
+                return Err(BuildError::Io { path, source });
+            }
+        }
+
+        Ok(Self { _file: file })
+    }
+}
+
 /// An ordered set of compilation units.
 #[derive(Debug, Clone)]
 pub struct BuildPlan {
@@ -830,12 +887,10 @@ fn find_package(root: &Path, name: &str) -> Result<Option<Package>, BuildError> 
         if entries
             .iter()
             .any(|path| path.file_name().is_some_and(|file| file == "Cargo.toml"))
+            && let Ok(package) = openbuild_manifest::load_package(&directory)
+            && package.name == name
         {
-            if let Ok(package) = openbuild_manifest::load_package(&directory) {
-                if package.name == name {
-                    return Ok(Some(package));
-                }
-            }
+            return Ok(Some(package));
         }
 
         for path in entries {
@@ -1436,5 +1491,23 @@ edition = \"2021\"
         let full = full_build_set(&packages, &resolution);
         assert!(full.contains(&build_key));
         assert!(!full.contains(&normal_key));
+    }
+
+    #[test]
+    fn target_lock_is_exclusive_and_released_on_drop() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lock = super::TargetLock::acquire(dir.path()).expect("lock");
+
+        let second = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(super::TARGET_LOCK_FILE))
+            .expect("lock file");
+        assert!(
+            second.try_lock().is_err(),
+            "a second handle must not get the lock"
+        );
+
+        drop(lock);
+        assert!(second.try_lock().is_ok(), "dropping releases the lock");
     }
 }

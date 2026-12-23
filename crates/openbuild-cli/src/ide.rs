@@ -17,6 +17,7 @@ Commands:
 Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
   --target <TRIPLE>       Target triple
+  --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   --output <PATH>         Where to write (default: <workspace>/rust-project.json)
   --stdout                Print the file instead of writing it
   -h, --help              Print this help";
@@ -37,6 +38,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 struct ProjectOptions {
     manifest_path: PathBuf,
     target: Option<String>,
+    target_dir: Option<PathBuf>,
     output: Option<PathBuf>,
     stdout: bool,
 }
@@ -46,6 +48,7 @@ impl Default for ProjectOptions {
         Self {
             manifest_path: PathBuf::from("."),
             target: None,
+            target_dir: None,
             output: None,
             stdout: false,
         }
@@ -62,7 +65,7 @@ fn rust_project_command(args: &[String]) -> Result<(), String> {
     let (workspace, resolution, toolchain, platform) =
         build::load_session(&options.manifest_path, options.target.as_deref())?;
     let session = Session::new(&workspace, &resolution, &toolchain, &platform);
-    let target_dir = workspace.root.join("target");
+    let target_dir = build::target_dir(&workspace, options.target_dir.as_deref());
     let value = rust_project::render(&session, &target_dir).map_err(|error| error.to_string())?;
     let rendered = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
 
@@ -91,6 +94,9 @@ fn parse_args(args: &[String]) -> Result<ProjectOptions, String> {
                 options.manifest_path = PathBuf::from(next_value(&mut iter, arg)?);
             }
             "--target" => options.target = Some(next_value(&mut iter, arg)?.to_owned()),
+            "--target-dir" => {
+                options.target_dir = Some(PathBuf::from(next_value(&mut iter, arg)?));
+            }
             "--output" => options.output = Some(PathBuf::from(next_value(&mut iter, arg)?)),
             "--stdout" => options.stdout = true,
             other => return Err(format!("unrecognized argument `{other}`")),

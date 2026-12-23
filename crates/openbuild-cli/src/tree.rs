@@ -277,13 +277,12 @@ impl Renderer<'_> {
             self.output.push_str(" (*)");
         }
 
-        if self.show_features {
-            if let Some(package) = self.resolution.packages.get(key) {
-                if !package.features.is_empty() {
-                    let features: Vec<&str> = package.features.iter().map(String::as_str).collect();
-                    let _ = write!(self.output, " (features: {})", features.join(", "));
-                }
-            }
+        if self.show_features
+            && let Some(package) = self.resolution.packages.get(key)
+            && !package.features.is_empty()
+        {
+            let features: Vec<&str> = package.features.iter().map(String::as_str).collect();
+            let _ = write!(self.output, " (features: {})", features.join(", "));
         }
 
         self.output.push('\n');

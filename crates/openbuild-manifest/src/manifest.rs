@@ -143,10 +143,10 @@ fn parse_shared_tables(
                 .to_path_buf();
 
             for dependency in dependencies.values_mut() {
-                if let DependencySource::Path { path } = &mut dependency.source {
-                    if path.is_relative() {
-                        *path = discovery::normalize_path(&workspace_root.join(&*path));
-                    }
+                if let DependencySource::Path { path } = &mut dependency.source
+                    && path.is_relative()
+                {
+                    *path = discovery::normalize_path(&workspace_root.join(&*path));
                 }
             }
 

@@ -256,23 +256,23 @@ fn discover_dir_targets(root: &Path, dir: &str, kind: TargetKind, out: &mut Vec<
 
     for path in read_dir_sorted(&base) {
         if path.is_file() {
-            if path.extension().is_some_and(|ext| ext == "rs") {
-                if let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) {
-                    out.push(Target {
-                        name: name.to_owned(),
-                        kind,
-                        src_path: PathBuf::from(dir).join(path.file_name().unwrap_or_default()),
-                    });
-                }
-            }
-        } else if path.join("main.rs").is_file() {
-            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            if path.extension().is_some_and(|ext| ext == "rs")
+                && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
+            {
                 out.push(Target {
                     name: name.to_owned(),
                     kind,
-                    src_path: PathBuf::from(dir).join(name).join("main.rs"),
+                    src_path: PathBuf::from(dir).join(path.file_name().unwrap_or_default()),
                 });
             }
+        } else if path.join("main.rs").is_file()
+            && let Some(name) = path.file_name().and_then(|name| name.to_str())
+        {
+            out.push(Target {
+                name: name.to_owned(),
+                kind,
+                src_path: PathBuf::from(dir).join(name).join("main.rs"),
+            });
         }
     }
 }

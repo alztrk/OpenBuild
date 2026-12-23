@@ -447,10 +447,10 @@ fn visit(
             target
         };
 
-        if let Some(target_key) = dependency.target.as_deref() {
-            if !platform.applies(target_key)? {
-                continue;
-            }
+        if let Some(target_key) = dependency.target.as_deref()
+            && !platform.applies(target_key)?
+        {
+            continue;
         }
 
         if let DependencySource::Path { path } = &dependency.source {

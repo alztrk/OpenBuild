@@ -118,6 +118,10 @@ pub(crate) fn execute_plan(
     mode: BuildMode,
     jobs: usize,
 ) -> Result<BuildReport, BuildError> {
+    // Serialize builds that share a target directory (for example several
+    // Git worktrees built with `--target-dir`).
+    let _target_lock = crate::TargetLock::acquire(&plan.target_dir)?;
+
     let profile_dir = plan.target_dir.join(plan.profile.directory());
     let deps_dir = profile_dir.join("deps");
     let fp_dir = profile_dir.join(".fingerprint");
@@ -172,7 +176,7 @@ pub(crate) fn execute_plan(
     prune_incremental(
         &incremental_dir,
         &live_sessions,
-        std::time::Duration::from_secs(7 * 24 * 60 * 60),
+        std::time::Duration::from_hours(7 * 24),
     );
 
     let mut states = vec![UnitState::Pending; count];
@@ -280,9 +284,132 @@ pub(crate) fn execute_plan(
                 }
 
                 // Fast path 1: local fingerprint hit (no dependency rebuilt).
-                if !any_dep_rebuilt && dep_hashes_ready {
-                    if let Some(saved) = load_fingerprint(&meta.fingerprint_path) {
-                        if is_fresh(&saved, &config_hash, &unit.package_root, &hash_cache) {
+                if !any_dep_rebuilt
+                    && dep_hashes_ready
+                    && let Some(saved) = load_fingerprint(&meta.fingerprint_path)
+                    && is_fresh(&saved, &config_hash, &unit.package_root, &hash_cache)
+                {
+                    mark_cached(
+                        index,
+                        unit,
+                        meta,
+                        saved,
+                        &mut states,
+                        &mut cached_count,
+                        &mut rebuilt_flags,
+                        &mut link_artifacts,
+                        &mut meta_paths,
+                        &mut script_outputs,
+                        &mut cas_keys,
+                    );
+                    enqueue_dependents(
+                        index,
+                        &plan.units,
+                        &metas,
+                        &mut states,
+                        &meta_paths,
+                        &link_artifacts,
+                        &mut ready_heap,
+                    );
+                    continue;
+                }
+
+                // Fast path 2: global BLAKE3 AC/CAS hit (shared across
+                // worktrees and homes).
+                let mut restored_script = false;
+                if let Some(cas_key) = &cas_key
+                    && let Ok(Some(restored)) = cas.restore_action(cas_key, &meta.deps_dir)
+                {
+                    let link_path = restored.get("link").cloned();
+                    let meta_path = restored.get("meta").cloned();
+                    let dep_info_path = restored.get("dep-info").cloned();
+                    // Fail open: a truncated or empty artifact is treated
+                    // as a cache miss and compiled normally.
+                    let usable = link_path.iter().chain(meta_path.iter()).all(|path| {
+                        path.metadata()
+                            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+                    });
+                    let primary = usable
+                        .then(|| link_path.as_ref().or(meta_path.as_ref()))
+                        .flatten();
+                    if let Some(primary) = primary {
+                        if unit.crate_type == CrateType::BuildScript {
+                            // The script binary comes from the cache, but
+                            // the script still runs to regenerate OUT_DIR.
+                            if let Some(output) = &unit.output {
+                                if let Some(parent) = output.parent() {
+                                    std::fs::create_dir_all(parent).map_err(|source| {
+                                        BuildError::Io {
+                                            path: parent.to_path_buf(),
+                                            source,
+                                        }
+                                    })?;
+                                }
+                                std::fs::rename(primary, output).map_err(|source| {
+                                    BuildError::Io {
+                                        path: output.clone(),
+                                        source,
+                                    }
+                                })?;
+                                restored_script = true;
+                            }
+                        } else {
+                            // Binary artifacts are restored under a hashed name
+                            // in `deps`; move them where the CLI expects them.
+                            let primary = if unit.crate_type == CrateType::Bin {
+                                match &unit.output {
+                                    Some(output) => {
+                                        if let Some(parent) = output.parent() {
+                                            std::fs::create_dir_all(parent).map_err(|source| {
+                                                BuildError::Io {
+                                                    path: parent.to_path_buf(),
+                                                    source,
+                                                }
+                                            })?;
+                                        }
+                                        std::fs::rename(primary, output).map_err(|source| {
+                                            BuildError::Io {
+                                                path: output.clone(),
+                                                source,
+                                            }
+                                        })?;
+                                        output.clone()
+                                    }
+                                    None => primary.clone(),
+                                }
+                            } else {
+                                primary.clone()
+                            };
+                            // A restored dep-info can list paths from another
+                            // worktree, so it must not make the local
+                            // fingerprint look fresh.
+                            let inputs = if meta.is_local {
+                                BTreeMap::new()
+                            } else {
+                                hash_inputs(
+                                    dep_info_path.as_deref().unwrap_or(&meta.dep_info_path),
+                                    &unit.src_path,
+                                    &hash_cache,
+                                )
+                            };
+                            let mut artifacts = vec![primary.to_string_lossy().into_owned()];
+                            if let Some(meta_file) = &meta_path {
+                                let meta_str = meta_file.to_string_lossy().into_owned();
+                                if !artifacts.contains(&meta_str) {
+                                    artifacts.push(meta_str);
+                                }
+                            }
+                            let stamps = input_stamps(&inputs);
+                            let saved = UnitFingerprint {
+                                config_hash: config_hash.clone(),
+                                inputs,
+                                input_stamps: stamps,
+                                artifacts,
+                                script_output: None,
+                                watched_env: BTreeMap::default(),
+                                watched_paths: BTreeMap::default(),
+                            };
+                            let _ = save_fingerprint(&meta.fingerprint_path, &saved);
                             mark_cached(
                                 index,
                                 unit,
@@ -306,129 +433,6 @@ pub(crate) fn execute_plan(
                                 &mut ready_heap,
                             );
                             continue;
-                        }
-                    }
-                }
-
-                // Fast path 2: global BLAKE3 AC/CAS hit (shared across
-                // worktrees and homes).
-                let mut restored_script = false;
-                if let Some(cas_key) = &cas_key {
-                    if let Ok(Some(restored)) = cas.restore_action(cas_key, &meta.deps_dir) {
-                        let link_path = restored.get("link").cloned();
-                        let meta_path = restored.get("meta").cloned();
-                        let dep_info_path = restored.get("dep-info").cloned();
-                        // Fail open: a truncated or empty artifact is treated
-                        // as a cache miss and compiled normally.
-                        let usable = link_path.iter().chain(meta_path.iter()).all(|path| {
-                            path.metadata()
-                                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-                        });
-                        let primary = usable
-                            .then(|| link_path.as_ref().or(meta_path.as_ref()))
-                            .flatten();
-                        if let Some(primary) = primary {
-                            if unit.crate_type == CrateType::BuildScript {
-                                // The script binary comes from the cache, but
-                                // the script still runs to regenerate OUT_DIR.
-                                if let Some(output) = &unit.output {
-                                    if let Some(parent) = output.parent() {
-                                        std::fs::create_dir_all(parent).map_err(|source| {
-                                            BuildError::Io {
-                                                path: parent.to_path_buf(),
-                                                source,
-                                            }
-                                        })?;
-                                    }
-                                    std::fs::rename(primary, output).map_err(|source| {
-                                        BuildError::Io {
-                                            path: output.clone(),
-                                            source,
-                                        }
-                                    })?;
-                                    restored_script = true;
-                                }
-                            } else {
-                                // Binary artifacts are restored under a hashed name
-                                // in `deps`; move them where the CLI expects them.
-                                let primary = if unit.crate_type == CrateType::Bin {
-                                    match &unit.output {
-                                        Some(output) => {
-                                            if let Some(parent) = output.parent() {
-                                                std::fs::create_dir_all(parent).map_err(
-                                                    |source| BuildError::Io {
-                                                        path: parent.to_path_buf(),
-                                                        source,
-                                                    },
-                                                )?;
-                                            }
-                                            std::fs::rename(primary, output).map_err(|source| {
-                                                BuildError::Io {
-                                                    path: output.clone(),
-                                                    source,
-                                                }
-                                            })?;
-                                            output.clone()
-                                        }
-                                        None => primary.clone(),
-                                    }
-                                } else {
-                                    primary.clone()
-                                };
-                                // A restored dep-info can list paths from another
-                                // worktree, so it must not make the local
-                                // fingerprint look fresh.
-                                let inputs = if meta.is_local {
-                                    BTreeMap::new()
-                                } else {
-                                    hash_inputs(
-                                        dep_info_path.as_deref().unwrap_or(&meta.dep_info_path),
-                                        &unit.src_path,
-                                        &hash_cache,
-                                    )
-                                };
-                                let mut artifacts = vec![primary.to_string_lossy().into_owned()];
-                                if let Some(meta_file) = &meta_path {
-                                    let meta_str = meta_file.to_string_lossy().into_owned();
-                                    if !artifacts.contains(&meta_str) {
-                                        artifacts.push(meta_str);
-                                    }
-                                }
-                                let stamps = input_stamps(&inputs);
-                                let saved = UnitFingerprint {
-                                    config_hash: config_hash.clone(),
-                                    inputs,
-                                    input_stamps: stamps,
-                                    artifacts,
-                                    script_output: None,
-                                    watched_env: BTreeMap::default(),
-                                    watched_paths: BTreeMap::default(),
-                                };
-                                let _ = save_fingerprint(&meta.fingerprint_path, &saved);
-                                mark_cached(
-                                    index,
-                                    unit,
-                                    meta,
-                                    saved,
-                                    &mut states,
-                                    &mut cached_count,
-                                    &mut rebuilt_flags,
-                                    &mut link_artifacts,
-                                    &mut meta_paths,
-                                    &mut script_outputs,
-                                    &mut cas_keys,
-                                );
-                                enqueue_dependents(
-                                    index,
-                                    &plan.units,
-                                    &metas,
-                                    &mut states,
-                                    &meta_paths,
-                                    &link_artifacts,
-                                    &mut ready_heap,
-                                );
-                                continue;
-                            }
                         }
                     }
                 }
@@ -610,12 +614,12 @@ fn mark_cached(
     {
         meta_paths[index] = Some(meta.meta_artifact_path.clone());
     }
-    if unit.crate_type == CrateType::BuildScript {
-        if let Some(saved_script) = saved.script_output {
-            let output: BuildScriptOutput = saved_script.into();
-            cas_keys[index] = Some(script_output_hash(&output));
-            script_outputs.insert(unit.package.clone(), output);
-        }
+    if unit.crate_type == CrateType::BuildScript
+        && let Some(saved_script) = saved.script_output
+    {
+        let output: BuildScriptOutput = saved_script.into();
+        cas_keys[index] = Some(script_output_hash(&output));
+        script_outputs.insert(unit.package.clone(), output);
     }
 }
 
@@ -688,10 +692,10 @@ fn build_unit_metas(
 
         let mut deps = Vec::new();
         for dep in &unit.dependencies {
-            if let Some(&dep_index) = lib_unit_by_pkg.get(&dep.package) {
-                if !deps.contains(&dep_index) {
-                    deps.push(dep_index);
-                }
+            if let Some(&dep_index) = lib_unit_by_pkg.get(&dep.package)
+                && !deps.contains(&dep_index)
+            {
+                deps.push(dep_index);
             }
         }
         direct_deps_all.push(deps);
@@ -706,10 +710,10 @@ fn build_unit_metas(
         let mut linked_scripts = Vec::new();
         if unit.crate_type == CrateType::BuildScript {
             for dep_pkg in &unit.linked_dependencies {
-                if let Some(&script_index) = script_unit_by_pkg.get(dep_pkg) {
-                    if !linked_scripts.contains(&script_index) {
-                        linked_scripts.push(script_index);
-                    }
+                if let Some(&script_index) = script_unit_by_pkg.get(dep_pkg)
+                    && !linked_scripts.contains(&script_index)
+                {
+                    linked_scripts.push(script_index);
                 }
             }
         }
@@ -887,10 +891,10 @@ fn is_ready(
     let unit = &units[index];
     let meta = &metas[index];
 
-    if let Some(script_dep) = meta.build_script_dep {
-        if states[script_dep] != UnitState::Done {
-            return false;
-        }
+    if let Some(script_dep) = meta.build_script_dep
+        && states[script_dep] != UnitState::Done
+    {
+        return false;
     }
 
     if !meta
@@ -1362,10 +1366,10 @@ fn run_unit_job(
             if meta.dep_info_path.is_file() {
                 outputs.push(("dep-info", meta.dep_info_path.as_path()));
             }
-            if !outputs.is_empty() {
-                if let Err(error) = cas.put_action(cas_key, &outputs) {
-                    eprintln!("warning: failed to store CAS entry `{cas_key}`: {error}");
-                }
+            if !outputs.is_empty()
+                && let Err(error) = cas.put_action(cas_key, &outputs)
+            {
+                eprintln!("warning: failed to store CAS entry `{cas_key}`: {error}");
             }
         }
     }

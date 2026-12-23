@@ -164,15 +164,14 @@ fn resolve_and_lock(
         .map_err(|error| error.to_string())?;
 
     let mut options = RegistryOptions::new(platform.clone());
-    if workspace.resolver.msrv_aware() {
-        if let Some(msrv) = workspace
+    if workspace.resolver.msrv_aware()
+        && let Some(msrv) = workspace
             .package
             .rust_version
             .as_deref()
             .and_then(parse_partial_version)
-        {
-            options = options.with_rust_version(msrv);
-        }
+    {
+        options = options.with_rust_version(msrv);
     }
 
     let resolution =

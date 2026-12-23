@@ -61,6 +61,16 @@ fn run_with_home(args: &[&str], home: &Path) -> Output {
         .expect("runs openbuild")
 }
 
+fn run_with_env(args: &[&str], key: &str, value: &Path) -> Output {
+    let home = tempfile::tempdir().expect("home");
+    Command::new(env!("CARGO_BIN_EXE_openbuild"))
+        .args(args)
+        .env("OPENBUILD_HOME", home.path())
+        .env(key, value)
+        .output()
+        .expect("runs openbuild")
+}
+
 const CHECKSUM: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MACRO_CHECKSUM: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -487,7 +497,14 @@ fn clean_removes_artifacts() {
 
     let output = run(&["clean", "--manifest-path", &project]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
-    assert!(!target.exists(), "clean removes the whole target dir");
+    assert!(
+        !target.join("debug").exists(),
+        "clean removes build artifacts"
+    );
+    assert!(
+        target.join(".openbuild-lock").exists(),
+        "the lock file survives clean"
+    );
 
     let again = run(&["clean", "--manifest-path", &project]);
     assert!(again.status.success());
@@ -1056,4 +1073,113 @@ fn ide_writes_rust_project_json() {
             .as_array()
             .is_some_and(|deps| !deps.is_empty())
     }));
+}
+
+#[test]
+fn build_honors_target_dir_override() {
+    let dir = fixture("minimal-bin");
+    let project = path(&dir, "minimal-bin");
+    let shared = dir.path().join("shared-target");
+
+    let output = run(&[
+        "build",
+        "--manifest-path",
+        &project,
+        "--target-dir",
+        &shared.to_string_lossy(),
+    ]);
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(
+        shared.join("debug").is_dir(),
+        "artifacts go to the override"
+    );
+    assert!(
+        !dir.path().join("minimal-bin").join("target").exists(),
+        "the workspace target dir stays untouched"
+    );
+}
+
+#[test]
+fn target_dir_env_var_is_used() {
+    let dir = fixture("minimal-bin");
+    let project = path(&dir, "minimal-bin");
+    let shared = dir.path().join("env-target");
+
+    let output = run_with_env(
+        &["build", "--manifest-path", &project],
+        "OPENBUILD_TARGET_DIR",
+        &shared,
+    );
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(shared.join("debug").is_dir());
+}
+
+#[test]
+fn worktrees_sharing_a_target_dir_reuse_artifacts() {
+    let home = tempfile::tempdir().expect("home");
+    let first = fixture("minimal-bin");
+    let second = fixture("minimal-bin");
+    let shared = first.path().join("shared-target");
+    let shared = shared.to_string_lossy().into_owned();
+
+    let one = run_with_home(
+        &[
+            "build",
+            "--manifest-path",
+            &path(&first, "minimal-bin"),
+            "--target-dir",
+            &shared,
+        ],
+        home.path(),
+    );
+    assert!(one.status.success(), "stderr: {}", stderr(&one));
+
+    let two = run_with_home(
+        &[
+            "build",
+            "--manifest-path",
+            &path(&second, "minimal-bin"),
+            "--target-dir",
+            &shared,
+        ],
+        home.path(),
+    );
+    assert!(two.status.success(), "stderr: {}", stderr(&two));
+    assert!(
+        stdout(&two).contains("0 compiled"),
+        "second worktree reuses the shared target: {}",
+        stdout(&two)
+    );
+}
+
+#[test]
+fn clean_honors_target_dir_override() {
+    let dir = fixture("minimal-bin");
+    let project = path(&dir, "minimal-bin");
+    let shared = dir.path().join("clean-target");
+
+    assert!(
+        run(&[
+            "build",
+            "--manifest-path",
+            &project,
+            "--target-dir",
+            &shared.to_string_lossy(),
+        ])
+        .status
+        .success()
+    );
+
+    let output = run(&[
+        "clean",
+        "--manifest-path",
+        &project,
+        "--target-dir",
+        &shared.to_string_lossy(),
+    ]);
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(!shared.join("debug").exists());
 }

@@ -110,16 +110,14 @@ fn crate_json(
     }
 
     // A binary can use its own package's library.
-    if target.kind == TargetKind::Bin {
-        if let Some(&index) = lib_index.get(key) {
-            if let Some(library) = package
-                .targets
-                .iter()
-                .find(|candidate| matches!(candidate.kind, TargetKind::Lib | TargetKind::ProcMacro))
-            {
-                deps.insert((index, library.name.replace('-', "_")));
-            }
-        }
+    if target.kind == TargetKind::Bin
+        && let Some(&index) = lib_index.get(key)
+        && let Some(library) = package
+            .targets
+            .iter()
+            .find(|candidate| matches!(candidate.kind, TargetKind::Lib | TargetKind::ProcMacro))
+    {
+        deps.insert((index, library.name.replace('-', "_")));
     }
 
     let deps: Vec<Value> = deps

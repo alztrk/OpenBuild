@@ -239,8 +239,8 @@ pub fn workspace_packages(workspace: &Workspace) -> Result<Vec<Package>, Resolve
 /// Collects registry requirements reachable from the workspace.
 ///
 /// Development dependencies are only collected for workspace members, as
-/// Cargo does. Target-specific declarations are filtered with `platform`;
-/// build dependencies are filtered with the host platform instead.
+/// Cargo does. Target-specific declarations are kept for all platforms so
+/// the resulting lockfile stays portable across operating systems.
 ///
 /// # Errors
 ///
@@ -248,29 +248,16 @@ pub fn workspace_packages(workspace: &Workspace) -> Result<Vec<Package>, Resolve
 /// expression is invalid.
 pub fn registry_requirements(
     workspace: &Workspace,
-    platform: &Platform,
+    _platform: &Platform,
 ) -> Result<Vec<RegistryRequirement>, ResolveError> {
     let local = LocalPackages::collect(workspace)?;
     let members: BTreeSet<PackageKey> = workspace.packages.iter().map(PackageKey::local).collect();
-    let host = Platform::host();
     let mut requirements = Vec::new();
 
     for (key, package) in &local.packages {
         for dependency in &package.dependencies {
             if dependency.kind == DependencyKind::Dev && !members.contains(key) {
                 continue;
-            }
-
-            let platform = if dependency.kind == DependencyKind::Build {
-                &host
-            } else {
-                platform
-            };
-
-            if let Some(target) = dependency.target.as_deref() {
-                if !platform.applies(target)? {
-                    continue;
-                }
             }
 
             match &dependency.source {

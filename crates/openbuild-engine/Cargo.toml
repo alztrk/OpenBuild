@@ -10,12 +10,17 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+jobserver.workspace = true
 openbuild-buildscript.workspace = true
 openbuild-manifest.workspace = true
 openbuild-pkg.workspace = true
 openbuild-resolve.workspace = true
 openbuild-toolchain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 semver.workspace = true
+tempfile.workspace = true

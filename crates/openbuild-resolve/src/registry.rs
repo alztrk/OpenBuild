@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use openbuild_manifest::DependencyKind;
 use openbuild_pkg::{IndexVersion, PackageIndex};
@@ -161,9 +161,11 @@ pub fn resolve_registry(
     options: &RegistryOptions,
 ) -> Result<RegistryResolution, ResolveError> {
     let mut requirements = requirements.to_vec();
+    let cache: RefCell<BTreeMap<String, Option<Arc<[IndexVersion]>>>> =
+        RefCell::new(BTreeMap::new());
 
     for _ in 0..MAX_ROUNDS {
-        let provider = IndexProvider::new(index, &requirements, options);
+        let provider = IndexProvider::new(index, &requirements, options, &cache);
         let selected = solve(&provider)?;
         let edges = provider.edges.take();
         let outcome = propagate_features(&provider, &selected, &edges, &requirements)?;
@@ -214,7 +216,7 @@ fn assemble(
         .filter(|(name, _)| name.as_str() != ROOT)
         .map(|(name, version)| {
             let checksum = provider.versions(name).ok().and_then(|versions| {
-                versions.as_ref().as_ref().and_then(|versions| {
+                versions.as_ref().and_then(|versions| {
                     versions
                         .iter()
                         .find(|entry| &entry.version == version)
@@ -257,9 +259,7 @@ struct IndexProvider<'a> {
     index: &'a dyn PackageIndex,
     requirements: &'a [RegistryRequirement],
     rust_version: Option<Version>,
-    platform: Platform,
-    host: Platform,
-    cache: RefCell<BTreeMap<String, Rc<Option<Vec<IndexVersion>>>>>,
+    cache: &'a RefCell<BTreeMap<String, Option<Arc<[IndexVersion]>>>>,
     edges: RefCell<Edges>,
 }
 
@@ -268,27 +268,26 @@ impl<'a> IndexProvider<'a> {
         index: &'a dyn PackageIndex,
         requirements: &'a [RegistryRequirement],
         options: &RegistryOptions,
+        cache: &'a RefCell<BTreeMap<String, Option<Arc<[IndexVersion]>>>>,
     ) -> Self {
         Self {
             index,
             requirements,
             rust_version: options.rust_version.clone(),
-            platform: options.platform.clone(),
-            host: Platform::host(),
-            cache: RefCell::new(BTreeMap::new()),
+            cache,
             edges: RefCell::new(BTreeMap::new()),
         }
     }
 
-    fn versions(&self, name: &str) -> Result<Rc<Option<Vec<IndexVersion>>>, ResolveError> {
+    fn versions(&self, name: &str) -> Result<Option<Arc<[IndexVersion]>>, ResolveError> {
         if let Some(entry) = self.cache.borrow().get(name) {
-            return Ok(Rc::clone(entry));
+            return Ok(entry.clone());
         }
 
-        let entry = Rc::new(self.index.versions(name)?);
+        let entry = self.index.versions(name)?;
         self.cache
             .borrow_mut()
-            .insert(name.to_owned(), Rc::clone(&entry));
+            .insert(name.to_owned(), entry.clone());
 
         Ok(entry)
     }
@@ -319,7 +318,7 @@ impl DependencyProvider for IndexProvider<'_> {
             .versions(package)
             .ok()
             .and_then(|versions| {
-                versions.as_ref().as_ref().map(|versions| {
+                versions.as_ref().map(|versions| {
                     versions
                         .iter()
                         .filter(|entry| range.contains(&entry.version))
@@ -342,7 +341,7 @@ impl DependencyProvider for IndexProvider<'_> {
         }
 
         let versions = self.versions(package)?;
-        let Some(versions) = versions.as_ref() else {
+        let Some(versions) = versions.as_deref() else {
             return Ok(None);
         };
 
@@ -381,8 +380,7 @@ impl DependencyProvider for IndexProvider<'_> {
 
         let versions = self.versions(package)?;
         let Some(entry) = versions
-            .as_ref()
-            .as_ref()
+            .as_deref()
             .and_then(|versions| versions.iter().find(|entry| &entry.version == version))
         else {
             return Ok(Dependencies::Unavailable(format!(
@@ -394,6 +392,9 @@ impl DependencyProvider for IndexProvider<'_> {
         let mut constraints: Map<String, Ranges<Version>> = Map::default();
         let mut edges: BTreeMap<String, EdgeRequest> = BTreeMap::new();
 
+        // Include target-specific dependencies regardless of host platform so
+        // the resulting lockfile stays portable across operating systems, like
+        // Cargo.lock. Filtering happens later when planning a build.
         for dependency in &entry.dependencies {
             if dependency.kind == DependencyKind::Dev {
                 continue;
@@ -401,18 +402,6 @@ impl DependencyProvider for IndexProvider<'_> {
 
             if dependency.optional && !enabled.contains(&dependency.name) {
                 continue;
-            }
-
-            if let Some(target) = &dependency.target {
-                let platform = if dependency.kind == DependencyKind::Build {
-                    &self.host
-                } else {
-                    &self.platform
-                };
-
-                if !platform.applies(target)? {
-                    continue;
-                }
             }
 
             let name = dependency.package_name().to_owned();
@@ -525,8 +514,7 @@ impl Propagation<'_, '_> {
         };
         let versions = provider.versions(package)?;
         let Some(entry) = versions
-            .as_ref()
-            .as_ref()
+            .as_deref()
             .and_then(|versions| versions.iter().find(|entry| entry.version == version))
         else {
             return Ok(());
@@ -534,13 +522,13 @@ impl Propagation<'_, '_> {
 
         let Some(items) = entry.features.get(feature).cloned() else {
             // Implicit feature: an optional dependency with this name.
-            self.activate(package, entry, feature)?;
+            self.activate(package, entry, feature);
             return Ok(());
         };
 
         for item in items {
             if let Some(dependency) = item.strip_prefix("dep:") {
-                self.activate(package, entry, dependency)?;
+                self.activate(package, entry, dependency);
             } else if let Some((dependency, requested)) = item.split_once('/') {
                 let (dependency, weak) = dependency
                     .strip_suffix('?')
@@ -552,7 +540,7 @@ impl Propagation<'_, '_> {
 
                 if !weak || active {
                     if !active {
-                        self.activate(package, entry, dependency)?;
+                        self.activate(package, entry, dependency);
                     }
                     self.queue
                         .push_back((dependency.to_owned(), requested.to_owned()));
@@ -568,12 +556,7 @@ impl Propagation<'_, '_> {
     /// Activates the optional dependency `name` of `parent`, queues its
     /// features and records a requirement if the solved version does not
     /// already satisfy the declaration.
-    fn activate(
-        &mut self,
-        parent: &str,
-        entry: &IndexVersion,
-        name: &str,
-    ) -> Result<(), ResolveError> {
+    fn activate(&mut self, parent: &str, entry: &IndexVersion, name: &str) {
         let declarations: Vec<openbuild_pkg::IndexDependency> = entry
             .dependencies
             .iter()
@@ -586,18 +569,8 @@ impl Propagation<'_, '_> {
             .collect();
 
         for dependency in declarations {
-            let platform = if dependency.kind == DependencyKind::Build {
-                &self.provider.host
-            } else {
-                &self.provider.platform
-            };
-
-            if let Some(target) = &dependency.target {
-                if !platform.applies(target)? {
-                    continue;
-                }
-            }
-
+            // Keep target-specific optional dependencies in the lockfile so
+            // resolution stays platform-independent.
             self.activated
                 .entry(parent.to_owned())
                 .or_default()
@@ -626,8 +599,6 @@ impl Propagation<'_, '_> {
                     });
             }
         }
-
-        Ok(())
     }
 }
 
@@ -1010,5 +981,26 @@ mod tests {
         assert!(enabled.contains("json"));
         assert!(enabled.contains("toml"));
         assert!(!enabled.contains("unused"));
+    }
+
+    #[test]
+    fn includes_target_specific_dependencies_for_portable_lockfiles() {
+        let mut index = MemoryIndex::new();
+        let mut win_only = dependency("winapi", "^0.3");
+        win_only.target = Some("cfg(windows)".to_owned());
+        index.insert(entry("app", "0.1.0", vec![win_only]));
+        index.insert(entry("winapi", "0.3.9", Vec::new()));
+
+        let linux = RegistryOptions::new(
+            Platform::from_triple("x86_64-unknown-linux-gnu").expect("triple"),
+        );
+        let resolution =
+            resolve_registry(&index, &[requirement("app", "^0.1")], &linux).expect("resolves");
+
+        assert_eq!(
+            resolution.version("winapi"),
+            Some(&Version::new(0, 3, 9)),
+            "target-specific deps stay in the lockfile on every host"
+        );
     }
 }

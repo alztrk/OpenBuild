@@ -1375,12 +1375,17 @@ dependencies = [
 name = "openbuild-engine"
 version = "0.1.0"
 dependencies = [
+ "jobserver",
  "openbuild-buildscript",
  "openbuild-manifest",
  "openbuild-pkg",
  "openbuild-resolve",
  "openbuild-toolchain",
  "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror",
 ]
 

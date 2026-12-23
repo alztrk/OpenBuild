@@ -92,10 +92,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let pool = SourcePool::new(config.source_pool()).map_err(|error| error.to_string())?;
     let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let transport = UreqTransport::new();
     let report = ensure_crates(
         &crates,
         &pool,
-        &UreqTransport,
+        &transport,
         &config.download_url,
         offline,
         jobs,
@@ -159,7 +160,7 @@ fn resolve_and_lock(
     let requirements =
         registry_requirements(workspace, platform).map_err(|error| error.to_string())?;
 
-    let index = SparseIndex::new(config, Box::new(UreqTransport), offline)
+    let index = SparseIndex::new(config, Box::new(UreqTransport::new()), offline)
         .map_err(|error| error.to_string())?;
 
     let mut options = RegistryOptions::new(platform.clone());

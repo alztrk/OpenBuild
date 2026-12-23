@@ -23,3 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   native `openbuild.toml` parsing, `Cargo.lock` v3/v4 and `openbuild.lock`
   reading/writing, `cfg()`-aware feature unification and the `openbuild tree`
   command (`--manifest-path`, `--target`, `-d`, `-i`, `-e features`).
+- Phase 1B & 2: lockless sparse index (`tame-index` with pooled `ureq::Agent`),
+  PubGrub resolver with platform-independent lockfiles, parallel `.crate`
+  downloads, immutable SHA-256 source pool, `gix` Git checkout support,
+  `rustc` toolchain discovery (single `--print sysroot --print cfg` query and
+  rustup proxy bypass), `build.rs` execution (`cargo:` / `cargo::` directives,
+  transitive `rustc-link-lib` / `rustc-link-search`, `rerun-if-changed` /
+  `rerun-if-env-changed` caching), proc-macros, deterministic
+  `-C extra-filename` hashing, parallel critical-path DAG scheduling with
+  `jobserver` and `.rmeta` pipelining, fingerprint-based up-to-date skipping,
+  warning propagation on successful builds, profile overrides with
+  `build-override` defaults, incremental builds for local debug units,
+  `--cap-lints allow` for registry dependencies, and `-j` / `--jobs` on
+  `build`, `check`, and `run`.

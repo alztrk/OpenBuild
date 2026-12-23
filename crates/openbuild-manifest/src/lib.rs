@@ -20,3 +20,5 @@ pub use model::{
     Dependency, DependencyKind, DependencySource, Edition, Package, PackageMetadata, Profile,
     Resolver, Target, TargetKind, Workspace,
 };
+/// Re-exported `toml` module for inspecting raw profile settings.
+pub use toml as toml_value;

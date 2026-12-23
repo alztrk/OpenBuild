@@ -2,9 +2,13 @@
 //!
 //! The engine owns the unit graph and orchestrates every lower layer: it
 //! loads package sources (local directories and the content-addressed pool),
-//! builds a [`BuildPlan`], then drives `rustc` for each unit in dependency
-//! order, runs `build.rs` scripts and links the final executables. It depends
-//! on every crate below it and must never be depended on by them.
+//! builds a [`BuildPlan`], then drives `rustc` in parallel with pipelining,
+//! fingerprint skipping, `build.rs` execution and `jobserver` coordination.
+//! It depends on every crate below it and must never be depended on by them.
+
+mod fingerprint;
+mod profile;
+mod scheduler;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -12,7 +16,8 @@ use std::process::Command;
 
 use openbuild_buildscript::{BuildScriptOutput, parse_output};
 use openbuild_manifest::{
-    DependencyKind, DependencySource, Edition, Package, TargetKind, Workspace,
+    DependencyKind, DependencySource, Edition, Package, Profile as ManifestProfile, TargetKind,
+    Workspace,
 };
 use openbuild_pkg::{PkgConfig, SourcePool};
 use openbuild_resolve::{PackageKey, Platform, Resolution, ResolveError, workspace_packages};
@@ -154,7 +159,7 @@ impl Profile {
 
 /// Whether units are fully built or only type-checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BuildMode {
+pub(crate) enum BuildMode {
     /// Produce real artifacts.
     Build,
     /// Produce metadata only.
@@ -203,16 +208,26 @@ pub struct Unit {
     /// Libraries this unit links against.
     pub dependencies: Vec<UnitDependency>,
     /// Final artifact, when it is known in advance (binaries and build
-    /// scripts). Library artifacts are discovered after compilation because
-    /// `rustc` names them with a content hash.
+    /// scripts). Library artifacts are named deterministically with the unit's
+    /// `-C extra-filename=-<hash>` during scheduling.
     pub output: Option<PathBuf>,
 }
 
-/// Outcome of a build.
+/// Outcome of a build or check run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildReport {
-    /// Number of units compiled.
+    /// Number of units actually compiled during this run.
     pub compiled: usize,
+    /// Number of units skipped because their fingerprint was still fresh.
+    pub cached: usize,
+}
+
+impl BuildReport {
+    /// Total number of units processed (`compiled + cached`).
+    #[must_use]
+    pub fn total(self) -> usize {
+        self.compiled + self.cached
+    }
 }
 
 /// A resolved build session: the inputs a build plan is made from.
@@ -268,10 +283,11 @@ impl<'a> Session<'a> {
 /// An ordered set of compilation units.
 #[derive(Debug, Clone)]
 pub struct BuildPlan {
-    units: Vec<Unit>,
-    full_build: BTreeSet<PackageKey>,
-    profile: Profile,
-    target_dir: PathBuf,
+    pub(crate) units: Vec<Unit>,
+    pub(crate) full_build: BTreeSet<PackageKey>,
+    pub(crate) profile: Profile,
+    pub(crate) profiles: BTreeMap<String, ManifestProfile>,
+    pub(crate) target_dir: PathBuf,
 }
 
 impl BuildPlan {
@@ -317,7 +333,7 @@ impl BuildPlan {
         };
 
         let order = topological_order(&packages, resolution)?;
-        let features = feature_sets(&packages, resolution);
+        let features = feature_sets(&packages, resolution, platform)?;
         let bin_dir = target_dir.join(profile.directory());
         let mut units = Vec::new();
 
@@ -440,10 +456,13 @@ impl BuildPlan {
             }
         }
 
+        let full_build = full_build_set(&packages, resolution);
+
         Ok(Self {
             units,
-            full_build: full_build_set(&packages, resolution),
+            full_build,
             profile,
+            profiles: workspace.profiles.clone(),
             target_dir,
         })
     }
@@ -470,69 +489,51 @@ impl BuildPlan {
             .collect()
     }
 
-    /// Compiles every unit in order.
+    /// Compiles every unit using the default parallel job count.
     ///
     /// # Errors
     ///
     /// Returns the compiler diagnostics of the first unit that fails.
     pub fn build(&self, toolchain: &Toolchain) -> Result<BuildReport, BuildError> {
-        self.compile_all(toolchain, BuildMode::Build)
+        self.build_with_jobs(toolchain, default_jobs())
+    }
+
+    /// Compiles every unit using up to `jobs` concurrent `rustc` invocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns the compiler diagnostics of the first unit that fails.
+    pub fn build_with_jobs(
+        &self,
+        toolchain: &Toolchain,
+        jobs: usize,
+    ) -> Result<BuildReport, BuildError> {
+        scheduler::execute_plan(self, toolchain, BuildMode::Build, jobs)
     }
 
     /// Type-checks every unit, emitting metadata only (like `cargo check`).
     ///
-    /// Build scripts are still compiled and run, because their output affects
-    /// the metadata of their package.
+    /// Build scripts and proc-macros (plus their dependencies) are still fully
+    /// built because scripts execute and proc-macros are loaded by `rustc`.
     ///
     /// # Errors
     ///
     /// Returns the compiler diagnostics of the first unit that fails.
     pub fn check(&self, toolchain: &Toolchain) -> Result<BuildReport, BuildError> {
-        self.compile_all(toolchain, BuildMode::Check)
+        self.check_with_jobs(toolchain, default_jobs())
     }
 
-    fn compile_all(
+    /// Type-checks every unit using up to `jobs` concurrent `rustc` invocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns the compiler diagnostics of the first unit that fails.
+    pub fn check_with_jobs(
         &self,
         toolchain: &Toolchain,
-        mode: BuildMode,
+        jobs: usize,
     ) -> Result<BuildReport, BuildError> {
-        let deps_dir = self.target_dir.join(self.profile.directory()).join("deps");
-        std::fs::create_dir_all(&deps_dir).map_err(|source| BuildError::Io {
-            path: deps_dir.clone(),
-            source,
-        })?;
-
-        let mut script_outputs: BTreeMap<PackageKey, BuildScriptOutput> = BTreeMap::new();
-        let mut libraries: BTreeMap<PackageKey, PathBuf> = BTreeMap::new();
-
-        for unit in &self.units {
-            let artifact = if unit.crate_type == CrateType::BuildScript {
-                self.compile(unit, toolchain, &deps_dir, &libraries, None, None, mode)?;
-                let output = self.run_build_script(unit, toolchain)?;
-                script_outputs.insert(unit.package.clone(), output);
-                None
-            } else {
-                let has_script = script_outputs.contains_key(&unit.package);
-                let out_dir = has_script.then(|| self.build_out_dir(&unit.package));
-                self.compile(
-                    unit,
-                    toolchain,
-                    &deps_dir,
-                    &libraries,
-                    script_outputs.get(&unit.package),
-                    out_dir.as_deref(),
-                    mode,
-                )?
-            };
-
-            if let Some(artifact) = artifact {
-                libraries.insert(unit.package.clone(), artifact);
-            }
-        }
-
-        Ok(BuildReport {
-            compiled: self.units.len(),
-        })
+        scheduler::execute_plan(self, toolchain, BuildMode::Check, jobs)
     }
 
     /// Runs an executable produced by this plan and waits for it.
@@ -560,226 +561,8 @@ impl BuildPlan {
         }
     }
 
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // one rustc invocation, kept together for readability
-    fn compile(
-        &self,
-        unit: &Unit,
-        toolchain: &Toolchain,
-        deps_dir: &Path,
-        libraries: &BTreeMap<PackageKey, PathBuf>,
-        script: Option<&BuildScriptOutput>,
-        out_dir: Option<&Path>,
-        mode: BuildMode,
-    ) -> Result<Option<PathBuf>, BuildError> {
-        // Build scripts run as real binaries and proc-macros are loaded by
-        // their dependents, so they and their dependencies are fully built
-        // even during `check`.
-        let mode = if self.full_build.contains(&unit.package) {
-            BuildMode::Build
-        } else {
-            mode
-        };
-        if let Some(parent) = unit.output.as_deref().and_then(Path::parent) {
-            std::fs::create_dir_all(parent).map_err(|source| BuildError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-
-        let is_library = matches!(unit.crate_type, CrateType::Lib | CrateType::ProcMacro);
-        let uses_staging = is_library || mode == BuildMode::Check;
-        let staging = if uses_staging {
-            let staging = self.staging_dir(unit);
-            if staging.exists() {
-                let _ = std::fs::remove_dir_all(&staging);
-            }
-            std::fs::create_dir_all(&staging).map_err(|source| BuildError::Io {
-                path: staging.clone(),
-                source,
-            })?;
-
-            Some(staging)
-        } else {
-            None
-        };
-
-        let mut command = Command::new(toolchain.rustc());
-        command
-            .arg("--crate-name")
-            .arg(&unit.crate_name)
-            .arg("--edition")
-            .arg(unit.edition.as_str())
-            .arg(&unit.src_path)
-            .arg("--crate-type")
-            .arg(match unit.crate_type {
-                CrateType::Lib => "lib",
-                CrateType::ProcMacro => "proc-macro",
-                CrateType::Bin | CrateType::BuildScript => "bin",
-            })
-            .arg("-C")
-            .arg(format!("metadata={}", version_stamp(&unit.package)))
-            .arg("-L")
-            .arg(format!("dependency={}", deps_dir.display()))
-            .env("CARGO_MANIFEST_DIR", &unit.package_root)
-            .env("CARGO_PKG_NAME", &unit.package.name)
-            .env("CARGO_PKG_VERSION", package_version(&unit.package))
-            .env("CARGO_PKG_VERSION_MAJOR", version_part(&unit.package, 0))
-            .env("CARGO_PKG_VERSION_MINOR", version_part(&unit.package, 1))
-            .env("CARGO_PKG_VERSION_PATCH", version_part(&unit.package, 2));
-
-        if mode == BuildMode::Check {
-            command.arg("--emit=metadata");
-        }
-
-        if let Some(staging) = &staging {
-            // Let rustc name the artifact with its content hash; it is moved
-            // into `deps_dir` afterwards so transitive dependencies can be
-            // found by hash.
-            command.arg("--out-dir").arg(staging);
-        } else if let Some(output) = &unit.output {
-            command.arg("-o").arg(output);
-        }
-
-        if unit.crate_type == CrateType::ProcMacro {
-            // rustc does not implicitly link `proc_macro` into proc-macro
-            // crates; Cargo passes it explicitly and so do we.
-            command.arg("--extern").arg("proc_macro");
-        }
-
-        match self.profile {
-            Profile::Debug => {
-                command.arg("-C").arg("debuginfo=2");
-            }
-            Profile::Release => {
-                command.arg("-C").arg("opt-level=3");
-            }
-        }
-
-        for flag in rustflags(
-            std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
-            std::env::var("RUSTFLAGS").ok().as_deref(),
-        ) {
-            command.arg(flag);
-        }
-
-        for feature in &unit.features {
-            command
-                .arg("--cfg")
-                .arg(format!("feature={}", quote_cfg(feature)));
-        }
-
-        for dependency in &unit.dependencies {
-            let Some(path) = libraries.get(&dependency.package) else {
-                return Err(BuildError::UnresolvedDependency {
-                    package: unit.package.to_string(),
-                    dependency: dependency.extern_name.clone(),
-                });
-            };
-
-            command
-                .arg("--extern")
-                .arg(format!("{}={}", dependency.extern_name, path.display()));
-        }
-
-        if let Some(out_dir) = out_dir {
-            command.env("OUT_DIR", out_dir);
-        }
-
-        if let Some(script) = script {
-            for cfg in &script.cfgs {
-                command.arg("--cfg").arg(cfg);
-            }
-            for check in &script.check_cfgs {
-                command.arg("--check-cfg").arg(check);
-            }
-            for (name, value) in &script.env {
-                command.env(name, value);
-            }
-            for library in &script.link_libs {
-                command.arg("-l").arg(library);
-            }
-            for search in &script.link_search {
-                command.arg("-L").arg(search);
-            }
-        }
-
-        let output = command.output().map_err(|source| BuildError::Spawn {
-            command: format!("{} {}", toolchain.rustc().display(), unit.crate_name),
-            source,
-        })?;
-
-        if !output.status.success() {
-            return Err(BuildError::Compile {
-                crate_name: unit.crate_name.clone(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            });
-        }
-
-        let Some(staging) = staging else {
-            return Ok(None);
-        };
-
-        if !is_library {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Ok(None);
-        }
-
-        let mut produced: Vec<PathBuf> = std::fs::read_dir(&staging)
-            .map_err(|source| BuildError::Io {
-                path: staging.clone(),
-                source,
-            })?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| is_library_artifact(path, mode))
-            .collect();
-        produced.sort();
-
-        let Some(artifact) = produced.first() else {
-            let _ = std::fs::remove_dir_all(&staging);
-
-            return Err(BuildError::MissingArtifact {
-                crate_name: unit.crate_name.clone(),
-            });
-        };
-
-        let file_name = artifact
-            .file_name()
-            .ok_or_else(|| BuildError::MissingArtifact {
-                crate_name: unit.crate_name.clone(),
-            })?;
-        let destination = deps_dir.join(file_name);
-
-        if destination.exists() {
-            std::fs::remove_file(&destination).map_err(|source| BuildError::Io {
-                path: destination.clone(),
-                source,
-            })?;
-        }
-
-        std::fs::rename(artifact, &destination).map_err(|source| BuildError::Io {
-            path: destination.clone(),
-            source,
-        })?;
-        let _ = std::fs::remove_dir_all(&staging);
-
-        Ok(Some(destination))
-    }
-
-    /// Directory rustc writes a library into before it is moved to `deps`.
-    fn staging_dir(&self, unit: &Unit) -> PathBuf {
-        self.target_dir
-            .join(self.profile.directory())
-            .join("staging")
-            .join(format!(
-                "{}-{}",
-                unit.crate_name,
-                version_stamp(&unit.package)
-            ))
-    }
-
     /// Directory `OUT_DIR` points to for packages with a build script.
-    fn build_out_dir(&self, key: &PackageKey) -> PathBuf {
+    pub(crate) fn build_out_dir(&self, key: &PackageKey) -> PathBuf {
         self.target_dir
             .join(self.profile.directory())
             .join("build")
@@ -788,10 +571,11 @@ impl BuildPlan {
     }
 
     /// Runs a compiled build script and parses its directives.
-    fn run_build_script(
+    pub(crate) fn run_build_script(
         &self,
         unit: &Unit,
         toolchain: &Toolchain,
+        jobserver: Option<&jobserver::Client>,
     ) -> Result<BuildScriptOutput, BuildError> {
         let executable = unit
             .output
@@ -809,20 +593,17 @@ impl BuildPlan {
         })?;
 
         let manifest_dir = &unit.package_root;
-        let version = unit
-            .package
-            .version
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default();
-        let mut parts = version.split('.');
-        let major = parts.next().unwrap_or("0").to_owned();
-        let minor = parts.next().unwrap_or("0").to_owned();
-        let patch = parts.next().unwrap_or("0").to_owned();
+        let version = package_version(&unit.package);
+        let major = version_part(&unit.package, 0);
+        let minor = version_part(&unit.package, 1);
+        let patch = version_part(&unit.package, 2);
         let profile = self.profile.directory();
         let release = self.profile == Profile::Release;
 
         let mut command = Command::new(executable);
+        if let Some(server) = jobserver {
+            server.configure(&mut command);
+        }
         command
             .current_dir(manifest_dir)
             .env("OUT_DIR", &out_dir)
@@ -839,14 +620,9 @@ impl BuildPlan {
             .env("OPT_LEVEL", if release { "3" } else { "0" })
             .env("DEBUG", if release { "false" } else { "true" })
             .env("RUSTC", toolchain.rustc())
-            .env(
-                "NUM_JOBS",
-                std::thread::available_parallelism()
-                    .map_or(4, std::num::NonZero::get)
-                    .to_string(),
-            );
+            .env("NUM_JOBS", default_jobs().to_string());
 
-        for (name, value) in target_env(toolchain.host()) {
+        for (name, value) in toolchain.cargo_cfg_env() {
             command.env(name, value);
         }
 
@@ -869,6 +645,10 @@ impl BuildPlan {
 
         Ok(parse_output(&String::from_utf8_lossy(&output.stdout)))
     }
+}
+
+fn default_jobs() -> usize {
+    std::thread::available_parallelism().map_or(4, std::num::NonZero::get)
 }
 
 /// Loads packages for every entry of the resolution.
@@ -951,44 +731,56 @@ fn load_packages(
     Ok(packages)
 }
 
-/// Feature names enabled for every package, following the manifest feature
-/// tables and dependency declarations.
+/// Feature names enabled for registry packages, respecting `default-features = false`.
 ///
-/// This fills the gap left by the version resolver: registry packages have no
-/// per-package feature set in the resolution yet, so the engine unifies them
-/// here before passing `--cfg feature="..."` to `rustc`.
+/// Local packages already carry unified features from `openbuild-resolve`.
 fn feature_sets(
     packages: &BTreeMap<PackageKey, Package>,
     resolution: &Resolution,
-) -> BTreeMap<PackageKey, BTreeSet<String>> {
+    platform: &Platform,
+) -> Result<BTreeMap<PackageKey, BTreeSet<String>>, BuildError> {
     let mut enabled: BTreeMap<PackageKey, BTreeSet<String>> = BTreeMap::new();
     let mut queue: VecDeque<(PackageKey, String)> = VecDeque::new();
+    let host = Platform::host();
 
-    // Default features are enabled for every package. A declaration-level
-    // `default-features = false` is not modeled yet.
-    for key in packages.keys() {
-        queue.push_back((key.clone(), "default".to_owned()));
-    }
-
-    // Features requested by dependency declarations.
+    // Seed from workspace root declarations (honoring `default-features`).
     for (key, resolved) in &resolution.packages {
         let Some(package) = packages.get(key) else {
             continue;
         };
 
         for declaration in &package.dependencies {
-            if declaration.features.is_empty() {
-                continue;
+            if let Some(target) = declaration.target.as_deref() {
+                let applicable = if declaration.kind == DependencyKind::Build {
+                    &host
+                } else {
+                    platform
+                };
+                if !applicable.applies(target)? {
+                    continue;
+                }
             }
+
+            let requirement = match &declaration.source {
+                DependencySource::Registry { req, .. } => Some(req),
+                DependencySource::Path { .. } | DependencySource::Git { .. } => None,
+            };
 
             let Some(dependency) = resolved
                 .dependencies
                 .iter()
-                .find(|candidate| candidate.name == declaration.package_name())
+                .filter(|candidate| candidate.name == declaration.package_name())
+                .find(|candidate| match (requirement, &candidate.version) {
+                    (Some(req), Some(version)) => req.matches(version),
+                    _ => true,
+                })
             else {
                 continue;
             };
 
+            if declaration.default_features {
+                queue.push_back((dependency.clone(), "default".to_owned()));
+            }
             for feature in &declaration.features {
                 queue.push_back((dependency.clone(), feature.clone()));
             }
@@ -1049,66 +841,19 @@ fn feature_sets(
         }
     }
 
-    enabled
+    Ok(enabled)
 }
 
 /// Quotes a feature name for `--cfg feature="..."`.
-fn quote_cfg(value: &str) -> String {
+pub(crate) fn quote_cfg(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// Whether `path` is a loadable library artifact for `mode`.
-fn is_library_artifact(path: &Path, mode: BuildMode) -> bool {
-    path.extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|extension| match mode {
-            BuildMode::Build => matches!(extension, "rlib" | "dll" | "so" | "dylib"),
-            BuildMode::Check => extension == "rmeta",
-        })
-}
-
-/// `CARGO_CFG_*` variables derived from a target triple.
-fn target_env(triple: &str) -> Vec<(&'static str, String)> {
-    let arch = triple.split('-').next().unwrap_or_default();
-    let os = if triple.contains("windows") {
-        "windows"
-    } else if triple.contains("linux") {
-        "linux"
-    } else if triple.contains("darwin") {
-        "macos"
-    } else if triple.contains("android") {
-        "android"
-    } else if triple.contains("ios") {
-        "ios"
-    } else {
-        "unknown"
-    };
-    let family = if os == "windows" { "windows" } else { "unix" };
-    let env = if triple.ends_with("-msvc") {
-        "msvc"
-    } else if triple.contains("gnu") {
-        "gnu"
-    } else {
-        ""
-    };
-
-    vec![
-        ("CARGO_CFG_TARGET_ARCH", arch.to_owned()),
-        ("CARGO_CFG_TARGET_OS", os.to_owned()),
-        ("CARGO_CFG_TARGET_FAMILY", family.to_owned()),
-        ("CARGO_CFG_TARGET_ENV", env.to_owned()),
-        (
-            "CARGO_CFG_TARGET_POINTER_WIDTH",
-            if arch.contains("64") { "64" } else { "32" }.to_owned(),
-        ),
-    ]
 }
 
 /// Splits user rustflags, preferring Cargo's encoded form.
 ///
 /// `CARGO_ENCODED_RUSTFLAGS` separates flags with the unit separator (0x1f),
 /// while `RUSTFLAGS` is split on whitespace.
-fn rustflags(encoded: Option<&str>, plain: Option<&str>) -> Vec<String> {
+pub(crate) fn rustflags(encoded: Option<&str>, plain: Option<&str>) -> Vec<String> {
     if let Some(encoded) = encoded {
         return encoded
             .split('\u{1f}')
@@ -1123,7 +868,7 @@ fn rustflags(encoded: Option<&str>, plain: Option<&str>) -> Vec<String> {
 }
 
 /// Version of a package as a string, or an empty string when unresolved.
-fn package_version(key: &PackageKey) -> String {
+pub(crate) fn package_version(key: &PackageKey) -> String {
     key.version
         .as_ref()
         .map(ToString::to_string)
@@ -1131,7 +876,7 @@ fn package_version(key: &PackageKey) -> String {
 }
 
 /// One numeric component of a package version.
-fn version_part(key: &PackageKey, index: usize) -> String {
+pub(crate) fn version_part(key: &PackageKey, index: usize) -> String {
     package_version(key)
         .split('.')
         .nth(index)
@@ -1139,7 +884,7 @@ fn version_part(key: &PackageKey, index: usize) -> String {
         .to_owned()
 }
 
-/// Deterministic stamp distinguishing versions of the same crate.
+/// Deterministic stamp distinguishing versions of the same crate in paths.
 fn version_stamp(key: &PackageKey) -> String {
     key.version.as_ref().map_or_else(
         || "0".to_owned(),
@@ -1149,21 +894,33 @@ fn version_stamp(key: &PackageKey) -> String {
 
 /// Packages that must be fully built even when only type-checking.
 ///
-/// Build scripts are executed and proc-macros are loaded by their dependents,
-/// which requires real artifacts and MIR for everything they link against.
+/// Only proc-macros, build-dependencies, and their transitive dependencies
+/// need real artifacts during `check`. Packages that merely own a `build.rs`
+/// can stay metadata-only for their library/binary targets; their build script
+/// unit itself is always compiled and executed as a binary.
 fn full_build_set(
     packages: &BTreeMap<PackageKey, Package>,
     resolution: &Resolution,
 ) -> BTreeSet<PackageKey> {
-    let mut full: BTreeSet<PackageKey> = packages
-        .iter()
-        .filter(|(_, package)| {
-            package.targets.iter().any(|target| {
-                matches!(target.kind, TargetKind::BuildScript | TargetKind::ProcMacro)
-            })
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
+    let mut full: BTreeSet<PackageKey> = BTreeSet::new();
+
+    for (key, package) in packages {
+        if package
+            .targets
+            .iter()
+            .any(|target| target.kind == TargetKind::ProcMacro)
+        {
+            full.insert(key.clone());
+        }
+
+        if let Some(resolved) = resolution.packages.get(key) {
+            for (dependency, kinds) in &resolved.dependency_kinds {
+                if kinds.contains(&DependencyKind::Build) && packages.contains_key(dependency) {
+                    full.insert(dependency.clone());
+                }
+            }
+        }
+    }
 
     let mut queue: Vec<PackageKey> = full.iter().cloned().collect();
     while let Some(key) = queue.pop() {
@@ -1183,58 +940,62 @@ fn full_build_set(
     full
 }
 
-/// Orders packages so every package comes after its dependencies.
+/// Orders packages so every package comes after its dependencies using Kahn's
+/// algorithm in O(V + E) time.
 fn topological_order(
     packages: &BTreeMap<PackageKey, Package>,
     resolution: &Resolution,
 ) -> Result<Vec<PackageKey>, BuildError> {
-    let mut remaining: BTreeMap<PackageKey, BTreeSet<PackageKey>> = packages
-        .keys()
-        .map(|key| {
-            let dependencies = resolution
-                .packages
-                .get(key)
-                .map(|package| {
-                    package
-                        .dependencies
-                        .iter()
-                        .filter(|dependency| packages.contains_key(*dependency))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
+    let mut in_degree: BTreeMap<PackageKey, usize> =
+        packages.keys().map(|key| (key.clone(), 0usize)).collect();
+    let mut dependents: BTreeMap<PackageKey, Vec<PackageKey>> = BTreeMap::new();
 
-            (key.clone(), dependencies)
-        })
+    for key in packages.keys() {
+        let Some(resolved) = resolution.packages.get(key) else {
+            continue;
+        };
+
+        for dependency in &resolved.dependencies {
+            if !packages.contains_key(dependency) || dependency == key {
+                continue;
+            }
+            *in_degree.entry(key.clone()).or_default() += 1;
+            dependents
+                .entry(dependency.clone())
+                .or_default()
+                .push(key.clone());
+        }
+    }
+
+    let mut queue: VecDeque<PackageKey> = in_degree
+        .iter()
+        .filter(|&(_, &degree)| degree == 0)
+        .map(|(key, _)| key.clone())
         .collect();
+    let mut order = Vec::with_capacity(packages.len());
 
-    let mut order = Vec::with_capacity(remaining.len());
+    while let Some(key) = queue.pop_front() {
+        order.push(key.clone());
 
-    while !remaining.is_empty() {
-        let ready: Vec<PackageKey> = remaining
-            .iter()
-            .filter(|(_, dependencies)| dependencies.is_empty())
-            .map(|(key, _)| key.clone())
-            .collect();
-
-        if ready.is_empty() {
-            let package = remaining
-                .keys()
-                .next()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            return Err(BuildError::Cycle { package });
-        }
-
-        for key in &ready {
-            remaining.remove(key);
-        }
-        for dependencies in remaining.values_mut() {
-            for key in &ready {
-                dependencies.remove(key);
+        if let Some(children) = dependents.get(&key) {
+            for child in children {
+                if let Some(degree) = in_degree.get_mut(child) {
+                    *degree -= 1;
+                    if *degree == 0 {
+                        queue.push_back(child.clone());
+                    }
+                }
             }
         }
-        order.extend(ready);
+    }
+
+    if order.len() != packages.len() {
+        let package = in_degree
+            .iter()
+            .find(|&(_, &degree)| degree > 0)
+            .map(|(key, _)| key.to_string())
+            .unwrap_or_default();
+        return Err(BuildError::Cycle { package });
     }
 
     Ok(order)
@@ -1320,14 +1081,14 @@ fn unit_dependencies(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
-    use openbuild_manifest::{Package, Workspace};
+    use openbuild_manifest::{DependencyKind, Package, Target, TargetKind, Workspace};
     use openbuild_resolve::{PackageKey, Platform, Resolution, ResolvedPackage};
     use semver::Version;
 
-    use super::{BuildPlan, CrateType, Profile};
+    use super::{BuildPlan, CrateType, Profile, full_build_set};
 
     fn package(name: &str) -> Package {
         let mut package = Package::new(name, Version::new(0, 1, 0));
@@ -1389,15 +1150,15 @@ mod tests {
     #[test]
     fn plans_a_library_before_its_dependent() {
         let mut core = package("core");
-        core.targets.push(openbuild_manifest::Target {
+        core.targets.push(Target {
             name: "core".to_owned(),
-            kind: openbuild_manifest::TargetKind::Lib,
+            kind: TargetKind::Lib,
             src_path: PathBuf::from("src/lib.rs"),
         });
         let mut app = package("app");
-        app.targets.push(openbuild_manifest::Target {
+        app.targets.push(Target {
             name: "app".to_owned(),
-            kind: openbuild_manifest::TargetKind::Bin,
+            kind: TargetKind::Bin,
             src_path: PathBuf::from("src/main.rs"),
         });
 
@@ -1439,9 +1200,9 @@ mod tests {
     #[test]
     fn plans_proc_macros_as_loadable_libraries() {
         let mut macros = package("macros");
-        macros.targets.push(openbuild_manifest::Target {
+        macros.targets.push(Target {
             name: "macros".to_owned(),
-            kind: openbuild_manifest::TargetKind::ProcMacro,
+            kind: TargetKind::ProcMacro,
             src_path: PathBuf::from("src/lib.rs"),
         });
 
@@ -1459,7 +1220,51 @@ mod tests {
         assert_eq!(unit.crate_type, CrateType::ProcMacro);
         assert_eq!(
             unit.output, None,
-            "library artifacts are named by rustc after compilation"
+            "library artifacts are named deterministically during scheduling"
         );
+    }
+
+    #[test]
+    fn full_build_set_excludes_normal_deps_of_build_script_packages() {
+        let mut app = package("app");
+        app.targets.push(Target {
+            name: "build-script-build".to_owned(),
+            kind: TargetKind::BuildScript,
+            src_path: PathBuf::from("build.rs"),
+        });
+        let normal_dep = package("normal_dep");
+        let build_dep = package("build_dep");
+
+        let app_key = PackageKey::local(&app);
+        let normal_key = PackageKey::local(&normal_dep);
+        let build_key = PackageKey::local(&build_dep);
+
+        let packages = BTreeMap::from([
+            (app_key.clone(), app),
+            (normal_key.clone(), normal_dep),
+            (build_key.clone(), build_dep),
+        ]);
+        let resolution = Resolution {
+            packages: BTreeMap::from([
+                (
+                    app_key,
+                    ResolvedPackage {
+                        dependencies: [normal_key.clone(), build_key.clone()].into(),
+                        dependency_kinds: BTreeMap::from([
+                            (normal_key.clone(), BTreeSet::from([DependencyKind::Normal])),
+                            (build_key.clone(), BTreeSet::from([DependencyKind::Build])),
+                        ]),
+                        ..ResolvedPackage::default()
+                    },
+                ),
+                (normal_key.clone(), ResolvedPackage::default()),
+                (build_key.clone(), ResolvedPackage::default()),
+            ]),
+            roots: Vec::new(),
+        };
+
+        let full = full_build_set(&packages, &resolution);
+        assert!(full.contains(&build_key));
+        assert!(!full.contains(&normal_key));
     }
 }

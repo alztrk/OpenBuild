@@ -1,7 +1,7 @@
 //! Sparse registry index client built on `tame-index` (sans-io).
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use openbuild_manifest::DependencyKind;
 use semver::{Version, VersionReq};
@@ -82,7 +82,7 @@ impl IndexDependency {
 pub trait PackageIndex: Send + Sync {
     /// Returns all published versions of a crate, or `None` if the crate does
     /// not exist.
-    fn versions(&self, name: &str) -> Result<Option<Vec<IndexVersion>>, PkgError>;
+    fn versions(&self, name: &str) -> Result<Option<Arc<[IndexVersion]>>, PkgError>;
 }
 
 /// Sparse index client with an on-disk ETag cache under the OpenBuild home.
@@ -94,7 +94,7 @@ pub struct SparseIndex {
     index: TameSparseIndex,
     transport: Box<dyn HttpTransport>,
     offline: bool,
-    cache: Mutex<BTreeMap<String, Vec<IndexVersion>>>,
+    cache: Mutex<BTreeMap<String, Arc<[IndexVersion]>>>,
     lock_path: tame_index::PathBuf,
 }
 
@@ -140,7 +140,7 @@ impl SparseIndex {
             .map(|name| self.index.crate_url(name))
     }
 
-    fn cached_versions(&self, name: &str) -> Result<Option<Vec<IndexVersion>>, PkgError> {
+    fn cached_versions(&self, name: &str) -> Result<Option<Arc<[IndexVersion]>>, PkgError> {
         let krate_name = KrateName::crates_io(name).map_err(|source| PkgError::Index {
             source: Box::new(source),
         })?;
@@ -160,10 +160,10 @@ impl SparseIndex {
             source: Box::new(source),
         })?;
 
-        convert_krate(&krate).map(Some)
+        convert_krate(&krate).map(|versions| Some(Arc::from(versions)))
     }
 
-    fn fetch_versions(&self, name: &str) -> Result<Option<Vec<IndexVersion>>, PkgError> {
+    fn fetch_versions(&self, name: &str) -> Result<Option<Arc<[IndexVersion]>>, PkgError> {
         if let Some(cached) = self
             .cache
             .lock()
@@ -237,12 +237,12 @@ impl SparseIndex {
         let krate = entry.deserialize().map_err(|source| PkgError::Index {
             source: Box::new(source),
         })?;
-        let versions = convert_krate(&krate)?;
+        let versions: Arc<[IndexVersion]> = Arc::from(convert_krate(&krate)?);
 
         self.cache
             .lock()
             .expect("index cache lock")
-            .insert(name.to_owned(), versions.clone());
+            .insert(name.to_owned(), Arc::clone(&versions));
 
         Ok(Some(versions))
     }
@@ -258,7 +258,7 @@ impl SparseIndex {
 }
 
 impl PackageIndex for SparseIndex {
-    fn versions(&self, name: &str) -> Result<Option<Vec<IndexVersion>>, PkgError> {
+    fn versions(&self, name: &str) -> Result<Option<Arc<[IndexVersion]>>, PkgError> {
         self.fetch_versions(name)
     }
 }
@@ -293,8 +293,8 @@ impl MemoryIndex {
 }
 
 impl PackageIndex for MemoryIndex {
-    fn versions(&self, name: &str) -> Result<Option<Vec<IndexVersion>>, PkgError> {
-        Ok(self.entries.get(name).cloned())
+    fn versions(&self, name: &str) -> Result<Option<Arc<[IndexVersion]>>, PkgError> {
+        Ok(self.entries.get(name).map(|v| Arc::from(v.as_slice())))
     }
 }
 

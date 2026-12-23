@@ -4,6 +4,7 @@
 //! triple and sysroot. SDK and linker discovery build on this metadata in a
 //! later phase. Independent of other `openbuild-*` crates.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,13 +49,20 @@ pub struct Toolchain {
     version: String,
     host: String,
     sysroot: PathBuf,
+    cfg: BTreeMap<String, Vec<String>>,
 }
 
 impl Toolchain {
     /// Finds `rustc` through `RUSTC` or `PATH` and queries its metadata.
     pub fn discover() -> Result<Self, ToolchainError> {
-        let rustc = find_rustc()?;
-        let verbose = run_rustc(&rustc, &["-vV"])?;
+        let explicit_rustc = env::var_os("RUSTC")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        let initial_rustc = match &explicit_rustc {
+            Some(path) => path.clone(),
+            None => find_rustc_in_path()?,
+        };
+        let verbose = run_rustc(&initial_rustc, &["-vV"])?;
 
         let field = |name: &str| {
             verbose
@@ -70,13 +78,33 @@ impl Toolchain {
 
         let version = field("release: ")?;
         let host = field("host: ")?;
-        let sysroot = PathBuf::from(run_rustc(&rustc, &["--print", "sysroot"])?.trim());
+        let combined = run_rustc(&initial_rustc, &["--print", "sysroot", "--print", "cfg"])?;
+        let mut lines = combined.lines();
+        let sysroot_line = lines
+            .next()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .ok_or_else(|| ToolchainError::InvalidOutput {
+                output: combined.clone(),
+            })?;
+        let sysroot = PathBuf::from(sysroot_line);
+        let cfg = parse_cfg(lines);
+
+        // Bypass the rustup proxy shim when `RUSTC` was not pinned explicitly.
+        // Inside one invocation the sysroot already matches the active toolchain,
+        // so calling the real binary avoids per-unit shim overhead.
+        let rustc = if explicit_rustc.is_some() {
+            initial_rustc
+        } else {
+            direct_rustc(&sysroot).unwrap_or(initial_rustc)
+        };
 
         Ok(Self {
             rustc,
             version,
             host,
             sysroot,
+            cfg,
         })
     }
 
@@ -104,6 +132,26 @@ impl Toolchain {
         &self.sysroot
     }
 
+    /// Parsed `rustc --print cfg` key/value entries for the host target.
+    ///
+    /// Flag-style entries without `="..."` are stored with an empty value list.
+    #[must_use]
+    pub fn cfg(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.cfg
+    }
+
+    /// `CARGO_CFG_*` environment variables derived from `rustc --print cfg`.
+    #[must_use]
+    pub fn cargo_cfg_env(&self) -> Vec<(String, String)> {
+        self.cfg
+            .iter()
+            .map(|(key, values)| {
+                let env_name = format!("CARGO_CFG_{}", key.to_ascii_uppercase());
+                (env_name, values.join(","))
+            })
+            .collect()
+    }
+
     /// Stable fingerprint of the toolchain for cache keys.
     #[must_use]
     pub fn fingerprint(&self) -> String {
@@ -122,14 +170,38 @@ impl Toolchain {
     }
 }
 
-fn find_rustc() -> Result<PathBuf, ToolchainError> {
-    if let Some(rustc) = env::var_os("RUSTC") {
-        let path = PathBuf::from(rustc);
-        if path.is_file() {
-            return Ok(path);
+fn direct_rustc(sysroot: &Path) -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "rustc.exe" } else { "rustc" };
+    let candidate = sysroot.join("bin").join(exe);
+    candidate.is_file().then_some(candidate)
+}
+
+fn parse_cfg<'a>(lines: impl Iterator<Item = &'a str>) -> BTreeMap<String, Vec<String>> {
+    let mut cfg: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if let Some((key, raw_value)) = line.split_once('=') {
+            let value = raw_value
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or(raw_value);
+            cfg.entry(key.to_owned())
+                .or_default()
+                .push(value.to_owned());
+        } else {
+            cfg.entry(line.to_owned()).or_default();
         }
     }
 
+    cfg
+}
+
+fn find_rustc_in_path() -> Result<PathBuf, ToolchainError> {
     let names: &[&str] = if cfg!(windows) {
         &["rustc.exe", "rustc"]
     } else {
@@ -198,5 +270,51 @@ mod tests {
         assert_eq!(toolchain.fingerprint(), toolchain.fingerprint());
         assert!(toolchain.fingerprint().contains(toolchain.host()));
         assert!(toolchain.version_parts().is_some());
+    }
+
+    #[test]
+    fn collects_real_cfg_entries() {
+        let toolchain = Toolchain::discover().expect("rustc is installed");
+        let cfg_env = toolchain.cargo_cfg_env();
+
+        assert!(
+            cfg_env
+                .iter()
+                .any(|(name, value)| name == "CARGO_CFG_TARGET_ARCH" && !value.is_empty()),
+            "missing CARGO_CFG_TARGET_ARCH"
+        );
+        assert!(
+            cfg_env
+                .iter()
+                .any(|(name, value)| name == "CARGO_CFG_TARGET_OS" && !value.is_empty()),
+            "missing CARGO_CFG_TARGET_OS"
+        );
+        assert!(
+            toolchain.cfg().contains_key("target_endian"),
+            "missing target_endian"
+        );
+    }
+
+    #[test]
+    fn parses_cfg_flags_and_multivalues() {
+        let parsed = super::parse_cfg(
+            [
+                "unix",
+                "target_feature=\"sse\"",
+                "target_feature=\"sse2\"",
+                "target_endian=\"little\"",
+            ]
+            .into_iter(),
+        );
+
+        assert_eq!(parsed.get("unix").map(Vec::as_slice), Some(&[][..]));
+        assert_eq!(
+            parsed.get("target_feature").map(Vec::as_slice),
+            Some(&["sse".to_owned(), "sse2".to_owned()][..])
+        );
+        assert_eq!(
+            parsed.get("target_endian").map(Vec::as_slice),
+            Some(&["little".to_owned()][..])
+        );
     }
 }

@@ -13,6 +13,7 @@ Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
   --target <TRIPLE>       Target triple (only the host is supported so far)
   --release               Build with optimizations
+  -j, --jobs <N>          Number of parallel jobs (default: available CPUs)
   --bin <NAME>            Binary to run when the package has several
   -h, --help              Print this help
 
@@ -38,7 +39,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let options = parse_args(args)?;
     let (plan, toolchain) = build::prepare(&options.build)?;
-    plan.build(&toolchain).map_err(|error| error.to_string())?;
+    match options.build.jobs {
+        Some(jobs) => plan.build_with_jobs(&toolchain, jobs),
+        None => plan.build(&toolchain),
+    }
+    .map_err(|error| error.to_string())?;
 
     let executables = plan.executables();
     let executable = match &options.bin {
@@ -76,6 +81,16 @@ fn parse_args(args: &[String]) -> Result<RunOptions, String> {
             }
             "--target" => options.build.target = Some(next_value(&mut iter, arg)?.to_owned()),
             "--release" => options.build.release = true,
+            "-j" | "--jobs" => {
+                let raw = next_value(&mut iter, arg)?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid value `{raw}` for `{arg}`"))?;
+                if parsed == 0 {
+                    return Err(format!("`{arg}` must be at least 1"));
+                }
+                options.build.jobs = Some(parsed);
+            }
             "--bin" => options.bin = Some(next_value(&mut iter, arg)?.to_owned()),
             other => return Err(format!("unrecognized argument `{other}`")),
         }

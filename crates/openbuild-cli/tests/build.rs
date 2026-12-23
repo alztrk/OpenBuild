@@ -547,3 +547,218 @@ fn rustflags_reach_rustc() {
     assert!(flagged.status.success(), "stderr: {}", stderr(&flagged));
     assert!(stdout(&flagged).contains("extra"));
 }
+
+#[test]
+fn skips_unchanged_units_and_rebuilds_on_edit() {
+    let dir = fixture("mini-workspace");
+    let project = path(&dir, "mini-workspace");
+
+    let first = run(&["build", "--manifest-path", &project, "-j", "2"]);
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    assert!(
+        stdout(&first).contains("2 compiled, 0 cached"),
+        "stdout: {}",
+        stdout(&first)
+    );
+
+    let second = run(&["build", "--manifest-path", &project, "-j", "2"]);
+    assert!(second.status.success(), "stderr: {}", stderr(&second));
+    assert!(
+        stdout(&second).contains("0 compiled, 2 cached"),
+        "stdout: {}",
+        stdout(&second)
+    );
+
+    let main_rs = dir
+        .path()
+        .join("mini-workspace")
+        .join("app")
+        .join("src")
+        .join("main.rs");
+    let updated = format!(
+        "{}\n// touched\n",
+        fs::read_to_string(&main_rs).expect("reads main.rs")
+    );
+    fs::write(&main_rs, updated).expect("updates main.rs");
+
+    let third = run(&["build", "--manifest-path", &project, "-j", "2"]);
+    assert!(third.status.success(), "stderr: {}", stderr(&third));
+    assert!(
+        stdout(&third).contains("1 compiled, 1 cached"),
+        "stdout: {}",
+        stdout(&third)
+    );
+}
+
+#[test]
+fn builds_two_versions_of_the_same_crate_without_collision() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = dir.path().join("home");
+    let v1_sum = "1111111111111111111111111111111111111111111111111111111111111111";
+    let v2_sum = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    write_pool_crate(
+        &home,
+        v1_sum,
+        "dup",
+        "0.1.0",
+        "[package]\nname = \"dup\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        &[("src/lib.rs", "pub fn version() -> u32 { 1 }\n")],
+    );
+    write_pool_crate(
+        &home,
+        v2_sum,
+        "dup",
+        "0.2.0",
+        "[package]\nname = \"dup\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+        &[("src/lib.rs", "pub fn version() -> u32 { 2 }\n")],
+    );
+
+    let lockfile = format!(
+        "version = 4\n\
+         \n\
+         [[package]]\n\
+         name = \"app\"\n\
+         version = \"0.1.0\"\n\
+         dependencies = [\n\
+         \x20\"dup 0.1.0\",\n\
+         \x20\"dup 0.2.0\",\n\
+         ]\n\
+         \n\
+         [[package]]\n\
+         name = \"dup\"\n\
+         version = \"0.1.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"{v1_sum}\"\n\
+         \n\
+         [[package]]\n\
+         name = \"dup\"\n\
+         version = \"0.2.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"{v2_sum}\"\n"
+    );
+
+    let project = locked_project(
+        dir.path(),
+        "dup_v1 = { package = \"dup\", version = \"0.1.0\" }\n\
+         dup_v2 = { package = \"dup\", version = \"0.2.0\" }\n",
+        "fn main() { println!(\"{}:{}\", dup_v1::version(), dup_v2::version()); }\n",
+        &lockfile,
+    );
+
+    let output = run_with_home(
+        &["run", "--manifest-path", &project.to_string_lossy()],
+        &home,
+    );
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("1:2"),
+        "stdout: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn surfaces_warnings_on_successful_build() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("warn-demo");
+    fs::create_dir_all(project.join("src")).expect("src dir");
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"warn-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("manifest");
+    fs::write(
+        project.join("src/main.rs"),
+        "fn main() { let unused_var = 123; }\n",
+    )
+    .expect("source");
+
+    let output = run(&["build", "--manifest-path", &project.to_string_lossy()]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("unused_var"),
+        "expected compiler warning on stderr, got: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn respects_default_features_false_on_registry_deps() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = dir.path().join("home");
+    write_pool_crate(
+        &home,
+        CHECKSUM,
+        "helper",
+        "0.1.0",
+        "[package]\n\
+         name = \"helper\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2021\"\n\
+         \n\
+         [features]\n\
+         default = [\"loud\"]\n\
+         loud = []\n",
+        &[(
+            "src/lib.rs",
+            "#[cfg(feature = \"loud\")]\n\
+             pub fn value() -> u32 { 42 }\n\
+             #[cfg(not(feature = \"loud\"))]\n\
+             pub fn value() -> u32 { 0 }\n",
+        )],
+    );
+
+    let lockfile = format!(
+        "version = 4\n\
+         \n\
+         [[package]]\n\
+         name = \"app\"\n\
+         version = \"0.1.0\"\n\
+         dependencies = [\n\
+         \x20\"helper\",\n\
+         ]\n\
+         \n\
+         [[package]]\n\
+         name = \"helper\"\n\
+         version = \"0.1.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"{CHECKSUM}\"\n"
+    );
+    let project = locked_project(
+        dir.path(),
+        "helper = { version = \"0.1.0\", default-features = false }\n",
+        "fn main() { println!(\"{}\", helper::value()); }\n",
+        &lockfile,
+    );
+
+    let output = run_with_home(
+        &["run", "--manifest-path", &project.to_string_lossy()],
+        &home,
+    );
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains('0'), "stdout: {}", stdout(&output));
+}
+
+#[test]
+fn skips_build_script_when_rerun_if_changed_is_fresh() {
+    let dir = fixture("build-script-demo");
+    let project = path(&dir, "build-script-demo");
+
+    let first = run(&["build", "--manifest-path", &project]);
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    assert!(
+        stdout(&first).contains("2 compiled, 0 cached"),
+        "stdout: {}",
+        stdout(&first)
+    );
+
+    let second = run(&["build", "--manifest-path", &project]);
+    assert!(second.status.success(), "stderr: {}", stderr(&second));
+    assert!(
+        stdout(&second).contains("0 compiled, 2 cached"),
+        "stdout: {}",
+        stdout(&second)
+    );
+}

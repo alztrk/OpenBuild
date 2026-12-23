@@ -39,13 +39,34 @@ pub trait HttpTransport: Send + Sync {
     fn get(&self, request: &HttpRequest) -> Result<HttpResponse, PkgError>;
 }
 
-/// Transport backed by `ureq`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct UreqTransport;
+/// Transport backed by a reusable `ureq::Agent` so TLS and TCP connections
+/// are pooled across requests.
+#[derive(Debug, Clone)]
+pub struct UreqTransport {
+    agent: ureq::Agent,
+}
+
+impl UreqTransport {
+    /// Creates a transport with a fresh connection-pooling agent.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            agent: ureq::Agent::new_with_defaults(),
+        }
+    }
+}
+
+impl Default for UreqTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl HttpTransport for UreqTransport {
     fn get(&self, request: &HttpRequest) -> Result<HttpResponse, PkgError> {
-        let mut builder = ureq::get(&request.url)
+        let mut builder = self
+            .agent
+            .get(&request.url)
             .config()
             .http_status_as_error(false)
             .build();
@@ -101,5 +122,11 @@ mod tests {
 
         assert_eq!(response.header("etag"), Some("\"abc\""));
         assert_eq!(response.header("missing"), None);
+    }
+
+    #[test]
+    fn creates_reusable_ureq_transport() {
+        let transport = super::UreqTransport::new();
+        let _cloned = transport.clone();
     }
 }

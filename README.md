@@ -8,9 +8,10 @@ compatibility with `Cargo.toml`, `Cargo.lock`, the `CARGO_*` build-script
 environment and the `cargo::` directive protocol, while sharing a
 machine-wide content-addressed cache across projects and Git worktrees.
 
-> Phase 1A: this repository currently contains the workspace skeleton, the
-> manifest/lockfile layer and the `openbuild tree` command. The CLI exposes
-> `--help`, `--version` and `tree`.
+> Phase 2: `openbuild` currently implements `tree`, `fetch`, `build`, `check`,
+> `run`, and `clean`, including parallel DAG scheduling, `rustc` `.rmeta`
+> pipelining, fingerprint-based skipping, `build.rs` execution, proc-macros,
+> and a lockless source pool. Global cross-worktree AC/CAS (Phase 3) is next.
 
 ## Workspace layout
 

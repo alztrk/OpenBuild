@@ -30,9 +30,11 @@ gix = { version = "0.84", default-features = false, features = [
     "revision",
     "sha1",
 ] }
+jobserver = "0.1"
 pubgrub = "0.3"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 tame-index = "0.28"
 tar = "0.4"

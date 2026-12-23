@@ -16,6 +16,7 @@ Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
   --target <TRIPLE>       Target triple (only the host is supported so far)
   --release               Build with optimizations
+  -j, --jobs <N>          Number of parallel jobs (default: available CPUs)
   -h, --help              Print this help";
 
 /// Options accepted by `openbuild build`.
@@ -27,6 +28,8 @@ pub struct BuildOptions {
     pub release: bool,
     /// Target triple.
     pub target: Option<String>,
+    /// Maximum number of parallel jobs.
+    pub jobs: Option<usize>,
 }
 
 impl Default for BuildOptions {
@@ -35,6 +38,7 @@ impl Default for BuildOptions {
             manifest_path: PathBuf::from("."),
             release: false,
             target: None,
+            jobs: None,
         }
     }
 }
@@ -47,6 +51,7 @@ Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
   --target <TRIPLE>       Target triple (only the host is supported so far)
   --release               Check with the release profile
+  -j, --jobs <N>          Number of parallel jobs (default: available CPUs)
   -h, --help              Print this help";
 
 /// Runs the `check` subcommand.
@@ -59,11 +64,17 @@ pub fn run_check(args: &[String]) -> Result<(), String> {
     let options = parse_args(args)?;
     let (plan, toolchain) = prepare(&options)?;
     let started = Instant::now();
-    let report = plan.check(&toolchain).map_err(|error| error.to_string())?;
+    let report = match options.jobs {
+        Some(jobs) => plan.check_with_jobs(&toolchain, jobs),
+        None => plan.check(&toolchain),
+    }
+    .map_err(|error| error.to_string())?;
 
     println!(
-        "check: {} units in {:.2?}",
+        "check: {} units ({} compiled, {} cached) in {:.2?}",
+        report.total(),
         report.compiled,
+        report.cached,
         started.elapsed()
     );
 
@@ -80,11 +91,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let options = parse_args(args)?;
     let (plan, toolchain) = prepare(&options)?;
     let started = Instant::now();
-    let report = plan.build(&toolchain).map_err(|error| error.to_string())?;
+    let report = match options.jobs {
+        Some(jobs) => plan.build_with_jobs(&toolchain, jobs),
+        None => plan.build(&toolchain),
+    }
+    .map_err(|error| error.to_string())?;
 
     println!(
-        "build: {} units in {:.2?}",
+        "build: {} units ({} compiled, {} cached) in {:.2?}",
+        report.total(),
         report.compiled,
+        report.cached,
         started.elapsed()
     );
 
@@ -139,6 +156,16 @@ fn parse_args(args: &[String]) -> Result<BuildOptions, String> {
             }
             "--target" => options.target = Some(next_value(&mut iter, arg)?.to_owned()),
             "--release" => options.release = true,
+            "-j" | "--jobs" => {
+                let raw = next_value(&mut iter, arg)?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid value `{raw}` for `{arg}`"))?;
+                if parsed == 0 {
+                    return Err(format!("`{arg}` must be at least 1"));
+                }
+                options.jobs = Some(parsed);
+            }
             other => return Err(format!("unrecognized argument `{other}`")),
         }
     }
@@ -191,5 +218,18 @@ mod tests {
 
         assert_eq!(options.manifest_path, std::path::Path::new("."));
         assert!(!options.release);
+        assert_eq!(options.jobs, None);
+    }
+
+    #[test]
+    fn parses_jobs_flag() {
+        let options = parse_args(&args(&["-j", "4"])).expect("valid -j");
+        assert_eq!(options.jobs, Some(4));
+
+        let options = parse_args(&args(&["--jobs", "2"])).expect("valid --jobs");
+        assert_eq!(options.jobs, Some(2));
+
+        assert!(parse_args(&args(&["-j", "0"])).is_err());
+        assert!(parse_args(&args(&["-j", "abc"])).is_err());
     }
 }

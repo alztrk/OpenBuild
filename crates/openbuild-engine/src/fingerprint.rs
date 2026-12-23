@@ -159,6 +159,7 @@ pub(crate) fn compute_unit_hash(
     unit: &Unit,
     profile: &ProfileSettings,
     rustflags: &[String],
+    rustc_wrapper: Option<&str>,
     toolchain_fingerprint: &str,
     dep_hashes: &[String],
     mode_tag: &str,
@@ -197,6 +198,7 @@ pub(crate) fn compute_unit_hash(
     for flag in rustflags {
         update_str(&mut hasher, flag);
     }
+    update_str(&mut hasher, rustc_wrapper.unwrap_or(""));
     for dep_hash in dep_hashes {
         update_str(&mut hasher, dep_hash);
     }

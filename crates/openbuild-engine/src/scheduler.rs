@@ -784,6 +784,7 @@ fn build_unit_metas(
             unit,
             &profile_settings_all[index],
             rustflags,
+            rustc_wrapper(unit.package.source.is_none()).as_deref(),
             toolchain_fp,
             &dep_hashes,
             mode_tag,
@@ -1066,7 +1067,15 @@ fn run_unit_job(
     let mut emitted_meta: Option<PathBuf> = None;
 
     if !job.run_script_only {
-        let mut command = Command::new(toolchain.rustc());
+        let wrapper = rustc_wrapper(meta.is_local);
+        let mut command = match &wrapper {
+            Some(wrapper) => {
+                let mut command = Command::new(wrapper);
+                command.arg(toolchain.rustc());
+                command
+            }
+            None => Command::new(toolchain.rustc()),
+        };
         if let Some(server) = jobserver {
             server.configure(&mut command);
         }
@@ -1391,6 +1400,32 @@ fn run_unit_job(
     })
 }
 
+/// Compiler wrapper from the environment, mirroring Cargo.
+///
+/// `RUSTC_WORKSPACE_WRAPPER` only applies to workspace members; both are
+/// commonly set to `sccache` or `cachepot`.
+fn rustc_wrapper(is_local: bool) -> Option<String> {
+    let read = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+
+    select_wrapper(
+        is_local,
+        read("RUSTC_WORKSPACE_WRAPPER"),
+        read("RUSTC_WRAPPER"),
+    )
+}
+
+fn select_wrapper(
+    is_local: bool,
+    workspace: Option<String>,
+    global: Option<String>,
+) -> Option<String> {
+    if is_local {
+        workspace.or(global)
+    } else {
+        global
+    }
+}
+
 fn has_user_linker_override(rustflags: &[String]) -> bool {
     rustflags.iter().any(|flag| {
         flag.starts_with("linker=") || flag.contains("-C linker=") || flag.contains("-fuse-ld=")
@@ -1434,6 +1469,25 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::prune_incremental;
+
+    #[test]
+    fn selects_the_rustc_wrapper_like_cargo() {
+        use super::select_wrapper;
+
+        assert_eq!(
+            select_wrapper(true, Some("ws".to_owned()), Some("global".to_owned())),
+            Some("ws".to_owned())
+        );
+        assert_eq!(
+            select_wrapper(true, None, Some("global".to_owned())),
+            Some("global".to_owned())
+        );
+        assert_eq!(
+            select_wrapper(false, Some("ws".to_owned()), Some("global".to_owned())),
+            Some("global".to_owned())
+        );
+        assert_eq!(select_wrapper(false, Some("ws".to_owned()), None), None);
+    }
 
     #[test]
     fn prunes_only_old_unused_incremental_sessions() {

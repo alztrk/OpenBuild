@@ -102,6 +102,12 @@ pub enum PkgError {
         /// What went wrong.
         message: String,
     },
+    /// A Git tree contained an entry that cannot be written to disk safely.
+    #[error("git tree entry `{name}` is not a safe file name")]
+    UnsafeGitPath {
+        /// Entry name as stored in the tree.
+        name: String,
+    },
     /// A path could not be represented as UTF-8.
     #[error("path `{path}` is not valid UTF-8")]
     InvalidPath {

@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 flate2.workspace = true
+gix.workspace = true
 openbuild-manifest.workspace = true
 semver.workspace = true
 sha2.workspace = true

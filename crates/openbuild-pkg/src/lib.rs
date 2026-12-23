@@ -21,7 +21,7 @@ pub use config::{
 };
 pub use download::{CrateDownload, DownloadReport, crate_url, ensure_crates};
 pub use error::PkgError;
-pub use git::{GitCheckout, GitProvider, GitReference, GitSpec, UnsupportedGit};
+pub use git::{GitCheckout, GitProvider, GitReference, GitSpec, GixGitProvider, UnsupportedGit};
 pub use hash::sha256_hex;
 pub use http::{HttpRequest, HttpResponse, HttpTransport, UreqTransport};
 pub use id::PackageId;

@@ -159,6 +159,102 @@ fn fetch_without_lockfile_needs_the_index() {
     assert!(stderr.contains("--offline"), "stderr: {stderr}");
 }
 
+/// Runs a `git` command in `dir`; returns whether it succeeded.
+fn git(dir: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[test]
+fn fetch_materializes_locked_git_dependencies() {
+    // The test drives a real local repository; skip when git is unavailable.
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+
+    if !git(&repo, &["init", "-q"]) {
+        return;
+    }
+
+    fs::write(repo.join("lib.rs"), "pub fn demo() {}\n").expect("writes source");
+    assert!(git(&repo, &["add", "."]));
+    assert!(git(
+        &repo,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]
+    ));
+
+    let rev = String::from_utf8(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse")
+            .stdout,
+    )
+    .expect("utf-8")
+    .trim()
+    .to_owned();
+
+    let project = dir.path().join("project");
+    fs::create_dir_all(&project).expect("project dir");
+    fs::write(
+        project.join("openbuild.toml"),
+        "[package]\nname = \"git-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("writes manifest");
+    let url = format!("file:///{}", repo.display().to_string().replace('\\', "/"));
+    fs::write(
+        project.join("openbuild.lock"),
+        format!(
+            "version = 4\n\
+             \n\
+             [[package]]\n\
+             name = \"git-demo\"\n\
+             version = \"0.1.0\"\n\
+             \n\
+             [[package]]\n\
+             name = \"gitdep\"\n\
+             version = \"0.1.0\"\n\
+             source = \"git+{url}#{rev}\"\n"
+        ),
+    )
+    .expect("writes lockfile");
+
+    let home = home(dir.path());
+    let output = run_fetch(&project, &home, &[]);
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("1 git"),
+        "stdout: {}",
+        stdout(&output)
+    );
+
+    let cached = run_fetch(&project, &home, &[]);
+    assert!(cached.status.success(), "stderr: {}", stderr(&cached));
+    assert!(
+        stdout(&cached).contains("0 git"),
+        "stdout: {}",
+        stdout(&cached)
+    );
+}
+
 #[test]
 fn fetch_rejects_unknown_arguments() {
     let project = project(true);

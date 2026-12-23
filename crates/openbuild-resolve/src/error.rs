@@ -84,4 +84,10 @@ pub enum ResolveError {
         /// PubGrub's human-readable conflict explanation.
         report: String,
     },
+    /// A Git dependency was found while resolving without a lockfile.
+    #[error("git dependency `{url}` requires a lockfile: only locked Git dependencies are fetched")]
+    GitRequiresLockfile {
+        /// Repository URL.
+        url: String,
+    },
 }

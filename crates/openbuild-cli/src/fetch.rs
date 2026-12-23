@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use openbuild_manifest::{Lockfile, Workspace};
 use openbuild_pkg::{
-    CrateDownload, PkgConfig, SourcePool, SparseIndex, UreqTransport, ensure_crates,
-    parse_partial_version,
+    CrateDownload, GitProvider, GitReference, GitSpec, GixGitProvider, PkgConfig, SourcePool,
+    SparseIndex, UreqTransport, ensure_crates, parse_partial_version, sha256_hex,
 };
 use openbuild_resolve::{
     Platform, RegistryOptions, compose_lockfile, registry_requirements, resolve, resolve_registry,
@@ -76,15 +76,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .load_lockfile()
         .map_err(|error| error.to_string())?;
 
-    let crates = match lockfile {
-        Some(lockfile) => crates_from_lockfile(&lockfile)?,
+    let (crates, git_specs) = match lockfile {
+        Some(lockfile) => locked_sources(&lockfile)?,
         None if locked => {
             return Err(format!(
                 "--locked was passed, but no lockfile was found under `{}`",
                 workspace.root.display()
             ));
         }
-        None => resolve_and_lock(&workspace, &platform, &config, offline)?,
+        None => (
+            resolve_and_lock(&workspace, &platform, &config, offline)?,
+            Vec::new(),
+        ),
     };
 
     let pool = SourcePool::new(config.source_pool()).map_err(|error| error.to_string())?;
@@ -99,15 +102,50 @@ pub fn run(args: &[String]) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
 
+    let git = ensure_git(&git_specs, &config, offline)?;
+
     println!(
-        "fetch: {} downloaded, {} cached, {} total in {:.2?}",
+        "fetch: {} downloaded, {} cached, {} git, {} total in {:.2?}",
         report.downloaded,
         report.cached,
-        report.downloaded + report.cached,
+        git,
+        report.downloaded + report.cached + git,
         started.elapsed()
     );
 
     Ok(())
+}
+
+/// Materializes locked Git dependencies into `~/.openbuild/git/checkouts`.
+///
+/// Already materialized checkouts are reused, so repeated runs stay offline.
+fn ensure_git(specs: &[GitSpec], config: &PkgConfig, offline: bool) -> Result<usize, String> {
+    let provider = GixGitProvider::new(config.home.join("git"));
+    let checkouts = config.home.join("git").join("checkouts");
+    let mut materialized = 0;
+
+    for spec in specs {
+        let destination = checkouts.join(sha256_hex(spec.key().as_bytes()));
+
+        if destination.is_dir() {
+            continue;
+        }
+
+        if offline {
+            return Err(format!(
+                "git dependency `{}` is not checked out in `{}` and network access is disabled (--offline)",
+                spec.url,
+                destination.display()
+            ));
+        }
+
+        provider
+            .checkout(spec, &destination)
+            .map_err(|error| error.to_string())?;
+        materialized += 1;
+    }
+
+    Ok(materialized)
 }
 
 /// Resolves registry dependencies from the sparse index and writes
@@ -125,13 +163,15 @@ fn resolve_and_lock(
         .map_err(|error| error.to_string())?;
 
     let mut options = RegistryOptions::new(platform.clone());
-    if let Some(msrv) = workspace
-        .package
-        .rust_version
-        .as_deref()
-        .and_then(parse_partial_version)
-    {
-        options = options.with_rust_version(msrv);
+    if workspace.resolver.msrv_aware() {
+        if let Some(msrv) = workspace
+            .package
+            .rust_version
+            .as_deref()
+            .and_then(parse_partial_version)
+        {
+            options = options.with_rust_version(msrv);
+        }
     }
 
     let resolution =
@@ -165,21 +205,21 @@ fn resolve_and_lock(
         .collect()
 }
 
-/// Registry packages recorded in a lockfile.
-fn crates_from_lockfile(lockfile: &Lockfile) -> Result<Vec<CrateDownload>, String> {
+/// Registry archives and Git checkouts recorded in a lockfile.
+fn locked_sources(lockfile: &Lockfile) -> Result<(Vec<CrateDownload>, Vec<GitSpec>), String> {
     let mut crates = Vec::new();
+    let mut git = Vec::new();
 
     for package in &lockfile.packages {
         let Some(source) = &package.source else {
             continue;
         };
 
-        if source.starts_with("git+") {
-            eprintln!(
-                "warning: skipping git dependency `{} {}` ({source}); \
-                 Git sources are not supported yet",
-                package.name, package.version
-            );
+        if let Some((url, rev)) = parse_git_source(source) {
+            git.push(GitSpec {
+                url,
+                reference: GitReference::Named(rev),
+            });
             continue;
         }
 
@@ -201,7 +241,20 @@ fn crates_from_lockfile(lockfile: &Lockfile) -> Result<Vec<CrateDownload>, Strin
         });
     }
 
-    Ok(crates)
+    git.sort_by_key(GitSpec::key);
+    git.dedup_by(|left, right| left.key() == right.key());
+
+    Ok((crates, git))
+}
+
+/// Splits a lockfile Git source (`git+URL?branch=x#rev`) into its URL and
+/// resolved revision.
+fn parse_git_source(source: &str) -> Option<(String, String)> {
+    let rest = source.strip_prefix("git+")?;
+    let (url, rev) = rest.split_once('#')?;
+    let url = url.split('?').next().unwrap_or(url);
+
+    Some((url.to_owned(), rev.to_owned()))
 }
 
 fn parse_args(args: &[String]) -> Result<FetchOptions, String> {
@@ -235,7 +288,7 @@ fn next_value<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{FetchOptions, parse_args};
+    use super::{FetchOptions, parse_args, parse_git_source};
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
@@ -262,6 +315,22 @@ mod tests {
     fn rejects_unknown_arguments() {
         assert!(parse_args(&args(&["--nope"])).is_err());
         assert!(parse_args(&args(&["--manifest-path"])).is_err());
+    }
+
+    #[test]
+    fn parses_git_sources() {
+        assert_eq!(
+            parse_git_source("git+https://example.com/demo.git?branch=main#abc123"),
+            Some((
+                "https://example.com/demo.git".to_owned(),
+                "abc123".to_owned()
+            ))
+        );
+        assert_eq!(parse_git_source("git+https://example.com/demo.git"), None);
+        assert_eq!(
+            parse_git_source("registry+https://github.com/rust-lang/crates.io-index"),
+            None
+        );
     }
 
     #[test]

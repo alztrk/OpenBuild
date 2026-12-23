@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use openbuild_manifest::DependencyKind;
@@ -32,16 +32,49 @@ pub struct RegistryRequirement {
     pub name: String,
     /// Accepted versions.
     pub req: VersionReq,
+    /// Features requested on the crate.
+    pub features: Vec<String>,
+    /// Whether the crate's default features are enabled.
+    pub default_features: bool,
 }
 
 impl RegistryRequirement {
-    /// Creates a requirement.
+    /// Creates a requirement with default features enabled and none extra.
     #[must_use]
     pub fn new(name: impl Into<String>, req: VersionReq) -> Self {
         Self {
             name: name.into(),
             req,
+            features: Vec::new(),
+            default_features: true,
         }
+    }
+
+    /// Sets the requested features and default-feature flag.
+    #[must_use]
+    pub fn with_features(mut self, features: Vec<String>, default_features: bool) -> Self {
+        self.features = features;
+        self.default_features = default_features;
+        self
+    }
+}
+
+/// A requested dependency edge, as declared by one crate version.
+#[derive(Debug, Clone, Default)]
+struct EdgeRequest {
+    /// Requirements declared for the dependency (intersected by PubGrub).
+    reqs: Vec<VersionReq>,
+    /// Features requested on the dependency.
+    features: std::collections::BTreeSet<String>,
+    /// Whether the dependency's default features are enabled.
+    default_features: bool,
+}
+
+impl EdgeRequest {
+    fn merge(&mut self, dependency: &openbuild_pkg::IndexDependency) {
+        self.reqs.push(dependency.req.clone());
+        self.features.extend(dependency.features.iter().cloned());
+        self.default_features |= dependency.default_features;
     }
 }
 
@@ -104,7 +137,18 @@ impl RegistryResolution {
     }
 }
 
+/// Maximum number of solve/propagate rounds before giving up.
+const MAX_ROUNDS: usize = 128;
+
+/// Activated dependency edges recorded by the provider.
+type Edges = BTreeMap<(String, Version), BTreeMap<String, EdgeRequest>>;
+
 /// Resolves `requirements` against `index`.
+///
+/// Optional dependencies activated by features are only known after a first
+/// solve, so solving repeats until the requirement set stops growing. This
+/// gives sound feature-aware version selection without complicating the
+/// PubGrub package model.
 ///
 /// # Errors
 ///
@@ -116,22 +160,55 @@ pub fn resolve_registry(
     requirements: &[RegistryRequirement],
     options: &RegistryOptions,
 ) -> Result<RegistryResolution, ResolveError> {
-    let provider = IndexProvider::new(index, requirements, options);
+    let mut requirements = requirements.to_vec();
 
-    let selected =
-        pubgrub::resolve(&provider, ROOT.to_owned(), Version::new(0, 0, 0)).map_err(|error| {
-            match error {
-                PubGrubError::NoSolution(tree) => ResolveError::Unsatisfiable {
-                    report: DefaultStringReporter::report(&tree),
-                },
-                PubGrubError::ErrorRetrievingDependencies { source, .. }
-                | PubGrubError::ErrorChoosingVersion { source, .. }
-                | PubGrubError::ErrorInShouldCancel(source) => source,
-            }
-        })?;
+    for _ in 0..MAX_ROUNDS {
+        let provider = IndexProvider::new(index, &requirements, options);
+        let selected = solve(&provider)?;
+        let edges = provider.edges.take();
+        let outcome = propagate_features(&provider, &selected, &edges, &requirements)?;
 
-    let edges = provider.edges.take();
+        let added: Vec<RegistryRequirement> = outcome
+            .extra_requirements
+            .into_iter()
+            .filter(|requirement| {
+                !requirements.iter().any(|existing| {
+                    existing.name == requirement.name && existing.req == requirement.req
+                })
+            })
+            .collect();
 
+        if added.is_empty() {
+            return Ok(assemble(&provider, &selected, &edges, &outcome.activated));
+        }
+
+        requirements.extend(added);
+    }
+
+    Err(ResolveError::Unsatisfiable {
+        report: "feature activation did not converge after several rounds".to_owned(),
+    })
+}
+
+fn solve(provider: &IndexProvider<'_>) -> Result<Map<String, Version>, ResolveError> {
+    pubgrub::resolve(provider, ROOT.to_owned(), Version::new(0, 0, 0)).map_err(
+        |error| match error {
+            PubGrubError::NoSolution(tree) => ResolveError::Unsatisfiable {
+                report: DefaultStringReporter::report(&tree),
+            },
+            PubGrubError::ErrorRetrievingDependencies { source, .. }
+            | PubGrubError::ErrorChoosingVersion { source, .. }
+            | PubGrubError::ErrorInShouldCancel(source) => source,
+        },
+    )
+}
+
+fn assemble(
+    provider: &IndexProvider<'_>,
+    selected: &Map<String, Version>,
+    edges: &Edges,
+    activated: &BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> RegistryResolution {
     let mut packages: Vec<RegistryPackage> = selected
         .iter()
         .filter(|(name, _)| name.as_str() != ROOT)
@@ -147,33 +224,33 @@ pub fn resolve_registry(
                 })
             });
 
-            let mut dependencies: Vec<String> = edges
+            let mut dependencies: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+
+            let edge_names = edges
                 .get(&(name.clone(), version.clone()))
-                .map(|names| {
-                    names
-                        .iter()
-                        .filter_map(|dependency| {
-                            selected
-                                .get(dependency)
-                                .map(|version| format!("{dependency} {version}"))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            dependencies.sort();
+                .into_iter()
+                .flat_map(|children| children.keys());
+            let activated_names = activated.get(name).into_iter().flatten();
+
+            for dependency in edge_names.chain(activated_names) {
+                if let Some(dependency_version) = selected.get(dependency) {
+                    dependencies.insert(format!("{dependency} {dependency_version}"));
+                }
+            }
 
             RegistryPackage {
                 name: name.clone(),
                 version: version.clone(),
                 checksum,
-                dependencies,
+                dependencies: dependencies.into_iter().collect(),
             }
         })
         .collect();
 
     packages.sort_by(|left, right| (&left.name, &left.version).cmp(&(&right.name, &right.version)));
 
-    Ok(RegistryResolution { packages })
+    RegistryResolution { packages }
 }
 
 struct IndexProvider<'a> {
@@ -183,7 +260,7 @@ struct IndexProvider<'a> {
     platform: Platform,
     host: Platform,
     cache: RefCell<BTreeMap<String, Rc<Option<Vec<IndexVersion>>>>>,
-    edges: RefCell<BTreeMap<(String, Version), std::collections::BTreeSet<String>>>,
+    edges: RefCell<Edges>,
 }
 
 impl<'a> IndexProvider<'a> {
@@ -315,7 +392,7 @@ impl DependencyProvider for IndexProvider<'_> {
 
         let enabled = activated_optional_dependencies(entry);
         let mut constraints: Map<String, Ranges<Version>> = Map::default();
-        let mut edges = std::collections::BTreeSet::new();
+        let mut edges: BTreeMap<String, EdgeRequest> = BTreeMap::new();
 
         for dependency in &entry.dependencies {
             if dependency.kind == DependencyKind::Dev {
@@ -344,7 +421,7 @@ impl DependencyProvider for IndexProvider<'_> {
                 .get(&name)
                 .map_or_else(|| ranges.clone(), |existing| existing.intersection(&ranges));
             constraints.insert(name.clone(), merged);
-            edges.insert(name);
+            edges.entry(name).or_default().merge(dependency);
         }
 
         self.edges
@@ -355,11 +432,209 @@ impl DependencyProvider for IndexProvider<'_> {
     }
 }
 
+/// Result of one feature-propagation pass.
+struct FeatureOutcome {
+    /// Requirements for optional dependencies that features activated.
+    extra_requirements: Vec<RegistryRequirement>,
+    /// Activated optional dependency edges per package.
+    activated: BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+/// Propagates features over a solved graph and reports newly required
+/// optional dependencies.
+fn propagate_features(
+    provider: &IndexProvider<'_>,
+    selected: &Map<String, Version>,
+    edges: &Edges,
+    roots: &[RegistryRequirement],
+) -> Result<FeatureOutcome, ResolveError> {
+    let mut propagation = Propagation {
+        provider,
+        selected,
+        enabled: BTreeMap::new(),
+        activated: BTreeMap::new(),
+        extra: BTreeMap::new(),
+        queue: VecDeque::new(),
+    };
+
+    for root in roots {
+        if root.default_features {
+            propagation
+                .queue
+                .push_back((root.name.clone(), "default".to_owned()));
+        }
+        for feature in &root.features {
+            propagation
+                .queue
+                .push_back((root.name.clone(), feature.clone()));
+        }
+    }
+
+    for children in edges.values() {
+        for (child, request) in children {
+            if !selected.contains_key(child) {
+                continue;
+            }
+
+            if request.default_features {
+                propagation
+                    .queue
+                    .push_back((child.clone(), "default".to_owned()));
+            }
+            for feature in &request.features {
+                propagation
+                    .queue
+                    .push_back((child.clone(), feature.clone()));
+            }
+        }
+    }
+
+    while let Some((package, feature)) = propagation.queue.pop_front() {
+        propagation.expand(&package, &feature)?;
+    }
+
+    Ok(FeatureOutcome {
+        extra_requirements: propagation.extra.into_values().collect(),
+        activated: propagation.activated,
+    })
+}
+
+struct Propagation<'a, 'i> {
+    provider: &'a IndexProvider<'i>,
+    selected: &'a Map<String, Version>,
+    enabled: BTreeMap<String, std::collections::BTreeSet<String>>,
+    activated: BTreeMap<String, std::collections::BTreeSet<String>>,
+    extra: BTreeMap<(String, String), RegistryRequirement>,
+    queue: VecDeque<(String, String)>,
+}
+
+impl Propagation<'_, '_> {
+    fn expand(&mut self, package: &str, feature: &str) -> Result<(), ResolveError> {
+        if !self
+            .enabled
+            .entry(package.to_owned())
+            .or_default()
+            .insert(feature.to_owned())
+        {
+            return Ok(());
+        }
+
+        let provider = self.provider;
+        let Some(version) = self.selected.get(package).cloned() else {
+            return Ok(());
+        };
+        let versions = provider.versions(package)?;
+        let Some(entry) = versions
+            .as_ref()
+            .as_ref()
+            .and_then(|versions| versions.iter().find(|entry| entry.version == version))
+        else {
+            return Ok(());
+        };
+
+        let Some(items) = entry.features.get(feature).cloned() else {
+            // Implicit feature: an optional dependency with this name.
+            self.activate(package, entry, feature)?;
+            return Ok(());
+        };
+
+        for item in items {
+            if let Some(dependency) = item.strip_prefix("dep:") {
+                self.activate(package, entry, dependency)?;
+            } else if let Some((dependency, requested)) = item.split_once('/') {
+                let (dependency, weak) = dependency
+                    .strip_suffix('?')
+                    .map_or((dependency, false), |name| (name, true));
+                let active = self
+                    .activated
+                    .get(package)
+                    .is_some_and(|activated| activated.contains(dependency));
+
+                if !weak || active {
+                    if !active {
+                        self.activate(package, entry, dependency)?;
+                    }
+                    self.queue
+                        .push_back((dependency.to_owned(), requested.to_owned()));
+                }
+            } else {
+                self.queue.push_back((package.to_owned(), item));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Activates the optional dependency `name` of `parent`, queues its
+    /// features and records a requirement if the solved version does not
+    /// already satisfy the declaration.
+    fn activate(
+        &mut self,
+        parent: &str,
+        entry: &IndexVersion,
+        name: &str,
+    ) -> Result<(), ResolveError> {
+        let declarations: Vec<openbuild_pkg::IndexDependency> = entry
+            .dependencies
+            .iter()
+            .filter(|dependency| {
+                dependency.name == name
+                    && dependency.optional
+                    && dependency.kind != DependencyKind::Dev
+            })
+            .cloned()
+            .collect();
+
+        for dependency in declarations {
+            let platform = if dependency.kind == DependencyKind::Build {
+                &self.provider.host
+            } else {
+                &self.provider.platform
+            };
+
+            if let Some(target) = &dependency.target {
+                if !platform.applies(target)? {
+                    continue;
+                }
+            }
+
+            self.activated
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(name.to_owned());
+
+            let child = dependency.package_name().to_owned();
+
+            if dependency.default_features {
+                self.queue.push_back((child.clone(), "default".to_owned()));
+            }
+            for feature in &dependency.features {
+                self.queue.push_back((child.clone(), feature.clone()));
+            }
+
+            let satisfied = self
+                .selected
+                .get(&child)
+                .is_some_and(|version| dependency.req.matches(version));
+
+            if !satisfied {
+                self.extra
+                    .entry((child.clone(), dependency.req.to_string()))
+                    .or_insert_with(|| {
+                        RegistryRequirement::new(child.clone(), dependency.req.clone())
+                            .with_features(dependency.features.clone(), dependency.default_features)
+                    });
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Optional dependencies activated by the crate's default feature set.
 ///
-/// This handles the `dep:name`, `name/feature`, `name?/feature` and implicit
-/// feature forms. Features requested on dependencies are not propagated by the
-/// Phase 1B resolver; only default features participate.
+/// Used during version solving; features beyond the defaults are handled by
+/// [`propagate_features`] in a second pass.
 fn activated_optional_dependencies(entry: &IndexVersion) -> std::collections::BTreeSet<String> {
     let mut enabled = std::collections::BTreeSet::new();
     let mut expanded = std::collections::BTreeSet::new();
@@ -619,6 +894,53 @@ mod tests {
             message.contains("1.0.0") && message.contains("2.0.0"),
             "report shows both ranges: {message}"
         );
+    }
+
+    #[test]
+    fn activates_optional_dependencies_from_requested_features() {
+        let mut index = MemoryIndex::new();
+        let mut app = entry("app", "0.1.0", Vec::new());
+        app.features
+            .insert("json".to_owned(), vec!["dep:json".to_owned()]);
+        let mut optional = dependency("json", "^1");
+        optional.optional = true;
+        app.dependencies.push(optional);
+        index.insert(app);
+        index.insert(entry("json", "1.0.0", Vec::new()));
+
+        let requirement = requirement("app", "^0.1").with_features(vec!["json".to_owned()], true);
+        let resolution = resolve_registry(&index, &[requirement], &options()).expect("resolves");
+
+        assert_eq!(resolution.version("json"), Some(&Version::new(1, 0, 0)));
+        let app = resolution
+            .packages
+            .iter()
+            .find(|package| package.name == "app")
+            .expect("app resolved");
+        assert_eq!(app.dependencies, ["json 1.0.0"]);
+    }
+
+    #[test]
+    fn propagates_features_of_dependencies() {
+        let mut index = MemoryIndex::new();
+        let mut middle = entry("middle", "1.0.0", Vec::new());
+        middle
+            .features
+            .insert("json".to_owned(), vec!["dep:json".to_owned()]);
+        let mut optional = dependency("json", "^1");
+        optional.optional = true;
+        middle.dependencies.push(optional);
+        index.insert(middle);
+        index.insert(entry("json", "1.0.0", Vec::new()));
+
+        let mut request = dependency("middle", "^1");
+        request.features = vec!["json".to_owned()];
+        index.insert(entry("app", "0.1.0", vec![request]));
+
+        let resolution =
+            resolve_registry(&index, &[requirement("app", "^0.1")], &options()).expect("resolves");
+
+        assert_eq!(resolution.version("json"), Some(&Version::new(1, 0, 0)));
     }
 
     #[test]

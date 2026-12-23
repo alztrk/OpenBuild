@@ -259,17 +259,37 @@ pub fn registry_requirements(
                 }
             }
 
-            if let DependencySource::Registry { req, .. } = &dependency.source {
-                requirements.push(RegistryRequirement::new(
-                    dependency.package_name(),
-                    req.clone(),
-                ));
+            match &dependency.source {
+                DependencySource::Registry { req, .. } => {
+                    requirements.push(
+                        RegistryRequirement::new(dependency.package_name(), req.clone())
+                            .with_features(
+                                dependency.features.clone(),
+                                dependency.default_features,
+                            ),
+                    );
+                }
+                DependencySource::Git { url, .. } => {
+                    return Err(ResolveError::GitRequiresLockfile { url: url.clone() });
+                }
+                DependencySource::Path { .. } => {}
             }
         }
     }
 
     requirements.sort_by(|left, right| {
-        (&left.name, left.req.to_string()).cmp(&(&right.name, right.req.to_string()))
+        (
+            &left.name,
+            left.req.to_string(),
+            &left.features,
+            left.default_features,
+        )
+            .cmp(&(
+                &right.name,
+                right.req.to_string(),
+                &right.features,
+                right.default_features,
+            ))
     });
     requirements.dedup();
 
@@ -680,10 +700,8 @@ mod tests {
 
         // Same inputs always render the same bytes.
         assert_eq!(
-            lockfile.to_toml_string().expect("renders"),
-            compose_lockfile(&local, &registry, source)
-                .to_toml_string()
-                .expect("renders")
+            lockfile.to_toml_string(),
+            compose_lockfile(&local, &registry, source).to_toml_string()
         );
     }
 }

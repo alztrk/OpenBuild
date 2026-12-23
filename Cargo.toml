@@ -25,6 +25,11 @@ license = "MIT OR Apache-2.0"
 # External shared dependencies.
 cfg-expr = { version = "0.20", features = ["targets"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+gix = { version = "0.84", default-features = false, features = [
+    "blocking-network-client",
+    "revision",
+    "sha1",
+] }
 pubgrub = "0.3"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

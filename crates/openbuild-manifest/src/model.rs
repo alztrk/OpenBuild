@@ -87,6 +87,13 @@ impl Resolver {
     pub fn separates_host_and_target(self) -> bool {
         matches!(self, Self::V2 | Self::V3)
     }
+
+    /// Whether version selection should prefer releases compatible with the
+    /// workspace's declared `rust-version` (resolver v3).
+    #[must_use]
+    pub fn msrv_aware(self) -> bool {
+        matches!(self, Self::V3)
+    }
 }
 
 /// Kind of build target declared by a package.

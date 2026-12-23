@@ -203,10 +203,16 @@ pub struct Unit {
     pub src_path: PathBuf,
     /// Directory of the package manifest.
     pub package_root: PathBuf,
+    /// Native library name declared via `package.links`, if any.
+    pub links: Option<String>,
     /// Features enabled for the package, passed as `--cfg feature="..."`.
     pub features: BTreeSet<String>,
     /// Libraries this unit links against.
     pub dependencies: Vec<UnitDependency>,
+    /// Normal dependency packages of this unit's package (used on build scripts
+    /// so `DEP_<LINKS>_<KEY>` metadata from direct normal dependencies is
+    /// visible when `build.rs` runs).
+    pub linked_dependencies: Vec<PackageKey>,
     /// Final artifact, when it is known in advance (binaries and build
     /// scripts). Library artifacts are named deterministically with the unit's
     /// `-C extra-filename=-<hash>` during scheduling.
@@ -362,6 +368,17 @@ impl BuildPlan {
                     &[DependencyKind::Build],
                     platform,
                 )?;
+                let linked_dependencies: Vec<PackageKey> = unit_dependencies(
+                    package,
+                    key,
+                    resolution,
+                    &packages,
+                    &[DependencyKind::Normal],
+                    platform,
+                )?
+                .into_iter()
+                .map(|dep| dep.package)
+                .collect();
                 let output = target_dir
                     .join(profile.directory())
                     .join("build")
@@ -375,8 +392,10 @@ impl BuildPlan {
                     edition: package.edition,
                     src_path: package.root.join(&script.src_path),
                     package_root: package.root.clone(),
+                    links: package.links.clone(),
                     features: enabled.clone(),
                     dependencies,
+                    linked_dependencies,
                     output: Some(output),
                 });
             }
@@ -408,8 +427,10 @@ impl BuildPlan {
                     edition: package.edition,
                     src_path: package.root.join(&lib.src_path),
                     package_root: package.root.clone(),
+                    links: package.links.clone(),
                     features: enabled.clone(),
                     dependencies,
+                    linked_dependencies: Vec::new(),
                     output: None,
                 });
             }
@@ -449,8 +470,10 @@ impl BuildPlan {
                     edition: package.edition,
                     src_path: package.root.join(&bin.src_path),
                     package_root: package.root.clone(),
+                    links: package.links.clone(),
                     features: enabled.clone(),
                     dependencies,
+                    linked_dependencies: Vec::new(),
                     output: Some(bin_dir.join(format!("{}{}", bin.name, EXE_SUFFIX))),
                 });
             }
@@ -576,6 +599,7 @@ impl BuildPlan {
         unit: &Unit,
         toolchain: &Toolchain,
         jobserver: Option<&jobserver::Client>,
+        dep_metadata: &[(String, String)],
     ) -> Result<BuildScriptOutput, BuildError> {
         let executable = unit
             .output
@@ -624,6 +648,14 @@ impl BuildPlan {
 
         for (name, value) in toolchain.cargo_cfg_env() {
             command.env(name, value);
+        }
+
+        for (name, value) in dep_metadata {
+            command.env(name, value);
+        }
+
+        if let Some(links) = &unit.links {
+            command.env("CARGO_MANIFEST_LINKS", links);
         }
 
         let output = command.output().map_err(|source| BuildError::Execute {

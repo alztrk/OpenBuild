@@ -230,6 +230,8 @@ pub struct Package {
     pub rust_version: Option<String>,
     /// License expression.
     pub license: Option<String>,
+    /// Native library name declared via `package.links`, if any.
+    pub links: Option<String>,
     /// Directory containing the package manifest.
     pub root: PathBuf,
     /// Manifest file the package was loaded from.
@@ -253,6 +255,7 @@ impl Package {
             edition: Edition::default(),
             rust_version: None,
             license: None,
+            links: None,
             root: PathBuf::new(),
             manifest_path: PathBuf::new(),
             targets: Vec::new(),

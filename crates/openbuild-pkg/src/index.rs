@@ -83,6 +83,10 @@ pub trait PackageIndex: Send + Sync {
     /// Returns all published versions of a crate, or `None` if the crate does
     /// not exist.
     fn versions(&self, name: &str) -> Result<Option<Arc<[IndexVersion]>>, PkgError>;
+
+    /// Best-effort parallel prefetch of multiple crate entries into the index
+    /// cache. Implementations backed by local memory may leave this as a no-op.
+    fn prefetch(&self, _names: &[&str], _jobs: usize) {}
 }
 
 /// Sparse index client with an on-disk ETag cache under the OpenBuild home.
@@ -186,29 +190,32 @@ impl SparseIndex {
         let krate_name = KrateName::crates_io(name).map_err(|source| PkgError::Index {
             source: Box::new(source),
         })?;
-        let lock = self.lock()?;
+        let http_request = {
+            let lock = self.lock()?;
+            let request = self
+                .index
+                .make_remote_request(krate_name, None, &lock)
+                .map_err(|source| PkgError::Index {
+                    source: Box::new(source),
+                })?;
 
-        let request = self
-            .index
-            .make_remote_request(krate_name, None, &lock)
-            .map_err(|source| PkgError::Index {
-                source: Box::new(source),
-            })?;
-
-        let http_request = HttpRequest {
-            url: request.uri,
-            headers: request
-                .headers
-                .iter()
-                .map(|(name, value)| {
-                    (
-                        name.as_str().to_owned(),
-                        value.to_str().unwrap_or_default().to_owned(),
-                    )
-                })
-                .collect(),
+            HttpRequest {
+                url: request.uri,
+                headers: request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_owned(),
+                            value.to_str().unwrap_or_default().to_owned(),
+                        )
+                    })
+                    .collect(),
+            }
         };
 
+        // Execute network I/O without holding any index lock so parallel
+        // prefetch requests run concurrently.
         let response = self.transport.get(&http_request)?;
         let revision = response.header("etag").map(HttpRevision::Etag);
         let status_code = tame_index::external::http::StatusCode::from_u16(response.status)
@@ -223,6 +230,7 @@ impl SparseIndex {
             body: &response.body,
         };
 
+        let lock = self.lock()?;
         let entry = self
             .index
             .parse_remote_response(krate_name, tame_response, true, &lock)
@@ -250,7 +258,7 @@ impl SparseIndex {
     fn lock(&self) -> Result<tame_index::flock::FileLock, PkgError> {
         LockOptions::new(&self.lock_path)
             .exclusive(false)
-            .try_lock()
+            .lock(|_| Some(std::time::Duration::from_secs(30)))
             .map_err(|source| PkgError::Index {
                 source: Box::new(source),
             })
@@ -260,6 +268,47 @@ impl SparseIndex {
 impl PackageIndex for SparseIndex {
     fn versions(&self, name: &str) -> Result<Option<Arc<[IndexVersion]>>, PkgError> {
         self.fetch_versions(name)
+    }
+
+    fn prefetch(&self, names: &[&str], jobs: usize) {
+        if self.offline || names.len() <= 1 {
+            return;
+        }
+
+        let uncached: Vec<&str> = {
+            let cache = self.cache.lock().expect("index cache lock");
+            let mut unique: Vec<&str> = names
+                .iter()
+                .copied()
+                .filter(|&name| !cache.contains_key(name))
+                .collect();
+            unique.sort_unstable();
+            unique.dedup();
+            unique
+        };
+
+        if uncached.is_empty() {
+            return;
+        }
+
+        let workers = jobs.clamp(1, uncached.len());
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&name) = uncached.get(index) else {
+                            break;
+                        };
+                        // Best-effort warming: any real error surfaces when the
+                        // resolver explicitly requests this crate.
+                        let _ = self.fetch_versions(name);
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -574,5 +623,30 @@ mod tests {
             Some(1)
         );
         assert_eq!(index.versions("missing").expect("query"), None);
+    }
+
+    #[test]
+    fn sparse_index_prefetches_multiple_crates_in_parallel() {
+        let dir = tempdir().expect("temp dir");
+        let transport = MockTransport::default();
+
+        for name in ["alpha", "beta", "gamma"] {
+            transport.respond(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: index_body(name, "0.1.0"),
+            });
+        }
+
+        let index =
+            SparseIndex::new(&config(&dir), Box::new(transport.clone()), false).expect("index");
+        index.prefetch(&["alpha", "beta", "gamma", "alpha"], 3);
+
+        assert_eq!(
+            transport.requests().len(),
+            3,
+            "duplicates must be skipped during prefetch"
+        );
+        assert_eq!(index.cache.lock().expect("cache").len(), 3);
     }
 }

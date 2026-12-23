@@ -1,13 +1,15 @@
-//! Deterministic unit hashing, `dep-info` parsing and freshness tracking.
+//! Deterministic BLAKE3 unit hashing, `dep-info` parsing, per-build hash
+//! memoization and freshness tracking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+use blake3::Hasher;
 use openbuild_buildscript::BuildScriptOutput;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::profile::ProfileSettings;
 use crate::{CrateType, Unit};
@@ -16,22 +18,43 @@ use crate::{CrateType, Unit};
 /// `-C extra-filename`.
 const SHORT_HASH_LEN: usize = 16;
 
+/// Per-build memoization cache for file and directory content hashes.
+#[derive(Debug, Default)]
+pub(crate) struct HashCache {
+    entries: Mutex<HashMap<PathBuf, String>>,
+}
+
+impl HashCache {
+    /// Returns the cached BLAKE3 hash of `path`, computing it on first access.
+    pub(crate) fn hash_path(&self, path: &Path) -> io::Result<String> {
+        if let Some(existing) = self.entries.lock().expect("hash cache").get(path).cloned() {
+            return Ok(existing);
+        }
+
+        let computed = hash_path(path)?;
+        self.entries
+            .lock()
+            .expect("hash cache")
+            .insert(path.to_path_buf(), computed.clone());
+        Ok(computed)
+    }
+}
+
 /// Persisted freshness record for a compiled unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UnitFingerprint {
     /// Combined hash of flags, toolchain, features, dependencies and build
     /// script inputs.
     pub(crate) config_hash: String,
-    /// SHA-256 of every source file reported by `rustc`'s `.d` dep-info file.
+    /// BLAKE3 digest of every source file reported by `rustc`'s `.d` dep-info file.
     pub(crate) inputs: BTreeMap<String, String>,
     /// Output artifacts that must still exist on disk.
     pub(crate) artifacts: Vec<String>,
-    /// Captured `rustc` warnings replayed? No, warnings are emitted on compile;
-    /// this stores the build script output when `unit` is a `BuildScript`.
+    /// Saved build script output when `unit` is a `BuildScript`.
     pub(crate) script_output: Option<SavedBuildScriptOutput>,
     /// Watched environment variables from `rerun-if-env-changed` (name -> value).
     pub(crate) watched_env: BTreeMap<String, Option<String>>,
-    /// Watched paths from `rerun-if-changed` (path -> SHA-256 or directory marker).
+    /// Watched paths from `rerun-if-changed` (path -> BLAKE3 or directory marker).
     pub(crate) watched_paths: BTreeMap<String, String>,
 }
 
@@ -46,6 +69,8 @@ pub(crate) struct SavedBuildScriptOutput {
     pub(crate) rerun_if_changed: Vec<String>,
     pub(crate) rerun_if_env_changed: Vec<String>,
     pub(crate) warnings: Vec<String>,
+    #[serde(default)]
+    pub(crate) metadata: Vec<(String, String)>,
 }
 
 impl From<&BuildScriptOutput> for SavedBuildScriptOutput {
@@ -59,6 +84,7 @@ impl From<&BuildScriptOutput> for SavedBuildScriptOutput {
             rerun_if_changed: output.rerun_if_changed.clone(),
             rerun_if_env_changed: output.rerun_if_env_changed.clone(),
             warnings: output.warnings.clone(),
+            metadata: output.metadata.clone(),
         }
     }
 }
@@ -74,15 +100,15 @@ impl From<SavedBuildScriptOutput> for BuildScriptOutput {
             rerun_if_changed: saved.rerun_if_changed,
             rerun_if_env_changed: saved.rerun_if_env_changed,
             warnings: saved.warnings,
+            metadata: saved.metadata,
         }
     }
 }
 
 /// Computes a stable short hex hash identifying a compilation unit.
 ///
-/// The hash includes package identity, source, crate kind, edition, features,
-/// profile settings, rustflags, toolchain fingerprint and dependency hashes so
-/// two versions (or feature sets) of the same crate never collide in `deps/`.
+/// Paths are normalized relative to `package_root` so identical registry
+/// crates produce the exact same hash across projects, worktrees and homes.
 pub(crate) fn compute_unit_hash(
     unit: &Unit,
     profile: &ProfileSettings,
@@ -91,7 +117,7 @@ pub(crate) fn compute_unit_hash(
     dep_hashes: &[String],
     mode_tag: &str,
 ) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = Hasher::new();
     update_str(&mut hasher, mode_tag);
     update_str(&mut hasher, &unit.package.name);
     update_str(
@@ -107,7 +133,14 @@ pub(crate) fn compute_unit_hash(
     update_str(&mut hasher, &unit.crate_name);
     update_str(&mut hasher, crate_type_tag(unit.crate_type));
     update_str(&mut hasher, unit.edition.as_str());
-    update_str(&mut hasher, &unit.src_path.to_string_lossy());
+    let relative_src = unit
+        .src_path
+        .strip_prefix(&unit.package_root)
+        .unwrap_or(&unit.src_path);
+    update_str(
+        &mut hasher,
+        &relative_src.to_string_lossy().replace('\\', "/"),
+    );
     update_str(&mut hasher, &profile.fingerprint_string());
     update_str(&mut hasher, toolchain_fingerprint);
     update_str(&mut hasher, &unit.features.len().to_string());
@@ -122,20 +155,40 @@ pub(crate) fn compute_unit_hash(
         update_str(&mut hasher, dep_hash);
     }
 
-    hex_short(&hasher.finalize())
+    hasher.finalize().to_hex()[..SHORT_HASH_LEN].to_owned()
+}
+
+/// Computes the global CAS action cache key for a registry unit whose source
+/// directory is content-addressed by its archive SHA-256.
+pub(crate) fn compute_cas_action_key(
+    unit_hash: &str,
+    pool_checksum: &str,
+    dep_cas_keys: &[Option<String>],
+) -> String {
+    let mut hasher = Hasher::new();
+    update_str(&mut hasher, "openbuild-ac-v1");
+    update_str(&mut hasher, unit_hash);
+    update_str(&mut hasher, pool_checksum);
+    for dep in dep_cas_keys {
+        update_str(&mut hasher, dep.as_deref().unwrap_or("local"));
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Extracts the 64-char hex archive checksum when `package_root` lives inside
+/// the content-addressed source pool (`.../<sha256>`).
+pub(crate) fn pool_checksum_for_root(package_root: &Path) -> Option<String> {
+    let name = package_root.file_name()?.to_str()?;
+    (name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())).then(|| name.to_owned())
 }
 
 /// Computes the combined configuration hash used for up-to-date checks.
-///
-/// Unlike [`compute_unit_hash`], this also folds in the upstream build script
-/// output and upstream dependency input hashes so any upstream change triggers
-/// a rebuild.
 pub(crate) fn compute_config_hash(
     unit_hash: &str,
     script: Option<&BuildScriptOutput>,
     dep_config_hashes: &[String],
 ) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = Hasher::new();
     update_str(&mut hasher, unit_hash);
     if let Some(script) = script {
         for cfg in &script.cfgs {
@@ -159,13 +212,18 @@ pub(crate) fn compute_config_hash(
             update_str(&mut hasher, "link-search");
             update_str(&mut hasher, search);
         }
+        for (key, value) in &script.metadata {
+            update_str(&mut hasher, "meta");
+            update_str(&mut hasher, key);
+            update_str(&mut hasher, value);
+        }
     }
     for dep in dep_config_hashes {
         update_str(&mut hasher, "dep");
         update_str(&mut hasher, dep);
     }
 
-    hex_full(&hasher.finalize())
+    hasher.finalize().to_hex().to_string()
 }
 
 /// Parses a `rustc` `.d` dep-info file and returns the unique input file paths.
@@ -177,8 +235,6 @@ pub(crate) fn parse_dep_info(contents: &str) -> Vec<PathBuf> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        // Lines look like: `<target>: <dep1> <dep2> ...` or standalone deps
-        // for `--emit=dep-info`.
         let Some((_target, rest)) = split_dep_line(trimmed) else {
             continue;
         };
@@ -210,8 +266,7 @@ pub(crate) fn parse_dep_info(contents: &str) -> Vec<PathBuf> {
     paths.into_iter().collect()
 }
 
-/// Splits a makefile-style dependency line while ignoring Windows drive colons
-/// like `C:\path`.
+/// Splits a makefile-style dependency line while ignoring Windows drive colons.
 fn split_dep_line(line: &str) -> Option<(&str, &str)> {
     let bytes = line.as_bytes();
     let mut index = 0;
@@ -229,11 +284,24 @@ fn split_dep_line(line: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Returns `true` when every input path recorded in `inputs` lives inside
+/// `package_root` (required before publishing an artifact into the global CAS).
+pub(crate) fn inputs_confined_to_root(
+    inputs: &BTreeMap<String, String>,
+    package_root: &Path,
+) -> bool {
+    !inputs.is_empty()
+        && inputs
+            .keys()
+            .all(|path| Path::new(path).starts_with(package_root))
+}
+
 /// Hashes every input file referenced by `dep_info_path`.
-///
-/// Falls back to hashing `fallback_src` when the dep-info file is absent or
-/// cannot be parsed.
-pub(crate) fn hash_inputs(dep_info_path: &Path, fallback_src: &Path) -> BTreeMap<String, String> {
+pub(crate) fn hash_inputs(
+    dep_info_path: &Path,
+    fallback_src: &Path,
+    cache: &HashCache,
+) -> BTreeMap<String, String> {
     let mut inputs = BTreeMap::new();
     let paths = fs::read_to_string(dep_info_path)
         .ok()
@@ -247,7 +315,7 @@ pub(crate) fn hash_inputs(dep_info_path: &Path, fallback_src: &Path) -> BTreeMap
     };
 
     for path in candidates {
-        if let Ok(hash) = hash_path(&path) {
+        if let Ok(hash) = cache.hash_path(&path) {
             inputs.insert(path.to_string_lossy().into_owned(), hash);
         }
     }
@@ -255,7 +323,7 @@ pub(crate) fn hash_inputs(dep_info_path: &Path, fallback_src: &Path) -> BTreeMap
     inputs
 }
 
-/// Hashes a file's contents, or records a missing/directory marker.
+/// Hashes a file's contents using BLAKE3, or records a missing/directory marker.
 pub(crate) fn hash_path(path: &Path) -> io::Result<String> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
@@ -264,7 +332,7 @@ pub(crate) fn hash_path(path: &Path) -> io::Result<String> {
     };
 
     if metadata.is_dir() {
-        let mut hasher = Sha256::new();
+        let mut hasher = Hasher::new();
         update_str(&mut hasher, "dir");
         let mut entries: Vec<_> = fs::read_dir(path)?.filter_map(Result::ok).collect();
         entries.sort_by_key(fs::DirEntry::file_name);
@@ -279,19 +347,17 @@ pub(crate) fn hash_path(path: &Path) -> io::Result<String> {
                 }
             }
         }
-        return Ok(hex_full(&hasher.finalize()));
+        return Ok(hasher.finalize().to_hex().to_string());
     }
 
-    let bytes = fs::read(path)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Ok(hex_full(&hasher.finalize()))
+    openbuild_cas::hash_file(path)
 }
 
 /// Captures `rerun-if-changed` and `rerun-if-env-changed` state for a build script.
 pub(crate) fn snapshot_build_script_watches(
     package_root: &Path,
     output: &BuildScriptOutput,
+    cache: &HashCache,
 ) -> (BTreeMap<String, String>, BTreeMap<String, Option<String>>) {
     let mut watched_paths = BTreeMap::new();
     for raw in &output.rerun_if_changed {
@@ -300,7 +366,9 @@ pub(crate) fn snapshot_build_script_watches(
         } else {
             package_root.join(raw)
         };
-        let hash = hash_path(&resolved).unwrap_or_else(|_| "error".to_owned());
+        let hash = cache
+            .hash_path(&resolved)
+            .unwrap_or_else(|_| "error".to_owned());
         watched_paths.insert(raw.clone(), hash);
     }
 
@@ -339,6 +407,7 @@ pub(crate) fn is_fresh(
     saved: &UnitFingerprint,
     expected_config_hash: &str,
     package_root: &Path,
+    cache: &HashCache,
 ) -> bool {
     if saved.config_hash != expected_config_hash {
         return false;
@@ -355,7 +424,7 @@ pub(crate) fn is_fresh(
     }
 
     for (path, expected_hash) in &saved.inputs {
-        let Ok(actual_hash) = hash_path(Path::new(path)) else {
+        let Ok(actual_hash) = cache.hash_path(Path::new(path)) else {
             return false;
         };
         if &actual_hash != expected_hash {
@@ -375,7 +444,7 @@ pub(crate) fn is_fresh(
         } else {
             package_root.join(raw)
         };
-        let Ok(actual_hash) = hash_path(&resolved) else {
+        let Ok(actual_hash) = cache.hash_path(&resolved) else {
             return false;
         };
         if &actual_hash != expected_hash {
@@ -384,6 +453,17 @@ pub(crate) fn is_fresh(
     }
 
     true
+}
+
+/// Combines all input hashes of a unit into a single hash for downstream cache invalidation.
+pub(crate) fn combined_fingerprint_hash(fingerprint: &UnitFingerprint) -> String {
+    let mut hasher = Hasher::new();
+    update_str(&mut hasher, &fingerprint.config_hash);
+    for (path, hash) in &fingerprint.inputs {
+        update_str(&mut hasher, path);
+        update_str(&mut hasher, hash);
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 fn crate_type_tag(crate_type: CrateType) -> &'static str {
@@ -395,24 +475,10 @@ fn crate_type_tag(crate_type: CrateType) -> &'static str {
     }
 }
 
-fn update_str(hasher: &mut Sha256, value: &str) {
+fn update_str(hasher: &mut Hasher, value: &str) {
     let len = (value.len() as u64).to_le_bytes();
-    hasher.update(len);
+    hasher.update(&len);
     hasher.update(value.as_bytes());
-}
-
-fn hex_full(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-fn hex_short(bytes: &[u8]) -> String {
-    let full = hex_full(bytes);
-    full[..SHORT_HASH_LEN].to_owned()
 }
 
 #[cfg(test)]
@@ -423,7 +489,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        UnitFingerprint, hash_path, is_fresh, load_fingerprint, parse_dep_info, save_fingerprint,
+        HashCache, UnitFingerprint, hash_path, inputs_confined_to_root, is_fresh, load_fingerprint,
+        parse_dep_info, pool_checksum_for_root, save_fingerprint,
     };
 
     #[test]
@@ -479,10 +546,42 @@ C:\\proj\\src\\main.rs:\n";
 
         save_fingerprint(&fp_path, &fp).expect("save");
         let loaded = load_fingerprint(&fp_path).expect("load");
-        assert!(is_fresh(&loaded, "cfg1", dir.path()));
-        assert!(!is_fresh(&loaded, "cfg2", dir.path()));
+        assert!(is_fresh(&loaded, "cfg1", dir.path(), &HashCache::default()));
+        assert!(!is_fresh(
+            &loaded,
+            "cfg2",
+            dir.path(),
+            &HashCache::default()
+        ));
 
         fs::write(&src, "fn main() { println!(\"hi\"); }").expect("modify src");
-        assert!(!is_fresh(&loaded, "cfg1", dir.path()));
+        assert!(!is_fresh(
+            &loaded,
+            "cfg1",
+            dir.path(),
+            &HashCache::default()
+        ));
+    }
+
+    #[test]
+    fn recognizes_content_addressed_pool_directories() {
+        let sum = "a".repeat(64);
+        assert_eq!(
+            pool_checksum_for_root(std::path::Path::new(&format!("/home/src/{sum}"))),
+            Some(sum)
+        );
+        assert_eq!(
+            pool_checksum_for_root(std::path::Path::new("/home/src/not-a-hash")),
+            None
+        );
+    }
+
+    #[test]
+    fn checks_inputs_confined_to_package_root() {
+        let root = std::path::Path::new("/pool/abc");
+        let confined = BTreeMap::from([("/pool/abc/src/lib.rs".to_owned(), "h".to_owned())]);
+        let escaped = BTreeMap::from([("/etc/passwd".to_owned(), "h".to_owned())]);
+        assert!(inputs_confined_to_root(&confined, root));
+        assert!(!inputs_confined_to_root(&escaped, root));
     }
 }

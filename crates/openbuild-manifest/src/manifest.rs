@@ -378,6 +378,10 @@ fn parse_package(
         "package.license",
         manifest_path,
     )?;
+    let links = package
+        .get("links")
+        .map(|value| expect_str(value, "package.links", manifest_path).map(str::to_owned))
+        .transpose()?;
 
     let dependencies = collect_dependencies(value, workspace_dependencies, manifest_path)?;
     let features = parse_features(value, manifest_path)?;
@@ -389,6 +393,7 @@ fn parse_package(
         edition,
         rust_version,
         license,
+        links,
         root: root.to_path_buf(),
         manifest_path: manifest_path.to_path_buf(),
         targets,

@@ -762,3 +762,163 @@ fn skips_build_script_when_rerun_if_changed_is_fresh() {
         stdout(&second)
     );
 }
+
+#[test]
+fn shares_compiled_registry_crates_across_projects_via_cas() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = dir.path().join("home");
+    write_pool_crate(
+        &home,
+        CHECKSUM,
+        "shared",
+        "0.1.0",
+        "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        &[(
+            "src/lib.rs",
+            "pub fn greeting() -> &'static str { \"cas-hit\" }\n",
+        )],
+    );
+
+    let lockfile = format!(
+        "version = 4\n\
+         \n\
+         [[package]]\n\
+         name = \"app\"\n\
+         version = \"0.1.0\"\n\
+         dependencies = [\n\
+         \x20\"shared\",\n\
+         ]\n\
+         \n\
+         [[package]]\n\
+         name = \"shared\"\n\
+         version = \"0.1.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"{CHECKSUM}\"\n"
+    );
+
+    let proj_a = dir.path().join("proj-a");
+    let proj_b = dir.path().join("proj-b");
+    for proj in [&proj_a, &proj_b] {
+        fs::create_dir_all(proj.join("src")).expect("project src");
+        fs::write(
+            proj.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             \n[dependencies]\nshared = \"0.1.0\"\n",
+        )
+        .expect("manifest");
+        fs::write(
+            proj.join("src/main.rs"),
+            "fn main() { println!(\"{}\", shared::greeting()); }\n",
+        )
+        .expect("main.rs");
+        fs::write(proj.join("Cargo.lock"), &lockfile).expect("lockfile");
+    }
+
+    let first = run_with_home(
+        &["build", "--manifest-path", &proj_a.to_string_lossy()],
+        &home,
+    );
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    assert!(
+        stdout(&first).contains("2 compiled, 0 cached"),
+        "stdout: {}",
+        stdout(&first)
+    );
+
+    // Second completely separate project reuses `shared` directly from the global CAS.
+    let second = run_with_home(
+        &["run", "--manifest-path", &proj_b.to_string_lossy()],
+        &home,
+    );
+    assert!(second.status.success(), "stderr: {}", stderr(&second));
+    assert!(
+        stdout(&second).contains("cas-hit"),
+        "stdout: {}",
+        stdout(&second)
+    );
+
+    let check_b = run_with_home(
+        &["build", "--manifest-path", &proj_b.to_string_lossy()],
+        &home,
+    );
+    assert!(check_b.status.success(), "stderr: {}", stderr(&check_b));
+    assert!(
+        stdout(&check_b).contains("0 compiled, 2 cached"),
+        "stdout: {}",
+        stdout(&check_b)
+    );
+
+    // After cleaning proj-b, rebuilding it still hits CAS for `shared`.
+    let clean_b = run_with_home(
+        &["clean", "--manifest-path", &proj_b.to_string_lossy()],
+        &home,
+    );
+    assert!(clean_b.status.success(), "stderr: {}", stderr(&clean_b));
+
+    let rebuilt_b = run_with_home(
+        &["build", "--manifest-path", &proj_b.to_string_lossy()],
+        &home,
+    );
+    assert!(rebuilt_b.status.success(), "stderr: {}", stderr(&rebuilt_b));
+    assert!(
+        stdout(&rebuilt_b).contains("1 compiled, 1 cached"),
+        "expected CAS hit for shared after clean, got: {}",
+        stdout(&rebuilt_b)
+    );
+}
+
+#[test]
+fn propagates_links_metadata_to_direct_dependents() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("ws");
+    let sys_dir = root.join("native-sys");
+    let app_dir = root.join("app");
+    fs::create_dir_all(sys_dir.join("src")).expect("sys src");
+    fs::create_dir_all(app_dir.join("src")).expect("app src");
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"native-sys\", \"app\"]\n",
+    )
+    .expect("ws manifest");
+
+    fs::write(
+        sys_dir.join("Cargo.toml"),
+        "[package]\nname = \"native-sys\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"my-native\"\n",
+    )
+    .expect("sys manifest");
+    fs::write(
+        sys_dir.join("build.rs"),
+        "fn main() { println!(\"cargo::metadata=include-dir=/opt/native/inc\"); }\n",
+    )
+    .expect("sys build.rs");
+    fs::write(sys_dir.join("src/lib.rs"), "pub fn ok() {}\n").expect("sys lib.rs");
+
+    fs::write(
+        app_dir.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         \n[dependencies]\nnative-sys = { path = \"../native-sys\" }\n",
+    )
+    .expect("app manifest");
+    fs::write(
+        app_dir.join("build.rs"),
+        "fn main() {\n\
+         let val = std::env::var(\"DEP_MY_NATIVE_INCLUDE_DIR\").expect(\"missing DEP var\");\n\
+         println!(\"cargo::rustc-env=GOT_DEP={val}\");\n\
+         }\n",
+    )
+    .expect("app build.rs");
+    fs::write(
+        app_dir.join("src/main.rs"),
+        "fn main() { native_sys::ok(); println!(\"{}\", env!(\"GOT_DEP\")); }\n",
+    )
+    .expect("app main.rs");
+
+    let output = run(&["run", "--manifest-path", &root.to_string_lossy()]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("/opt/native/inc"),
+        "stdout: {}",
+        stdout(&output)
+    );
+}

@@ -1,20 +1,25 @@
-//! Critical-path parallel DAG scheduler with `rustc` pipelining and
-//! `jobserver` integration.
+//! Critical-path parallel DAG scheduler with `rustc` pipelining, global
+//! BLAKE3 AC/CAS reuse, zero-clone worker borrows, and `jobserver` coordination.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
-use openbuild_buildscript::{BuildScriptOutput, parse_output};
+use openbuild_buildscript::BuildScriptOutput;
+use openbuild_cas::Cas;
+use openbuild_pkg::PkgConfig;
 use openbuild_resolve::PackageKey;
 use openbuild_toolchain::Toolchain;
 use serde::Deserialize;
 
 use crate::fingerprint::{
-    SavedBuildScriptOutput, UnitFingerprint, compute_config_hash, compute_unit_hash, hash_inputs,
-    is_fresh, load_fingerprint, save_fingerprint, snapshot_build_script_watches,
+    HashCache, SavedBuildScriptOutput, UnitFingerprint, combined_fingerprint_hash,
+    compute_cas_action_key, compute_config_hash, compute_unit_hash, hash_inputs,
+    inputs_confined_to_root, is_fresh, load_fingerprint, pool_checksum_for_root, save_fingerprint,
+    snapshot_build_script_watches,
 };
 use crate::profile::ProfileSettings;
 use crate::{BuildError, BuildMode, BuildPlan, BuildReport, CrateType, Unit};
@@ -34,27 +39,22 @@ enum RustcMessage {
     Other,
 }
 
-/// Information passed from the coordinator thread to a worker executing one unit.
-struct UnitJob {
+/// Borrowed job descriptor passed into a scoped worker thread (zero cloning of
+/// `Unit`, `ProfileSettings`, or `rustflags`).
+struct UnitJob<'a> {
     index: usize,
-    unit: Unit,
-    unit_hash: String,
+    unit: &'a Unit,
+    meta: &'a UnitMeta,
     config_hash: String,
-    mode: BuildMode,
-    is_local: bool,
-    profile_settings: ProfileSettings,
-    rustflags: Vec<String>,
-    deps_dir: PathBuf,
-    incremental_dir: PathBuf,
-    fingerprint_path: PathBuf,
-    dep_info_path: PathBuf,
+    rustflags: &'a [String],
+    incremental_dir: &'a Path,
     extern_paths: Vec<(String, PathBuf)>,
     script_output: Option<BuildScriptOutput>,
+    dep_metadata: Vec<(String, String)>,
     transitive_link_libs: Vec<String>,
     transitive_link_search: Vec<String>,
     out_dir: Option<PathBuf>,
     run_script_only: bool,
-    skip_compile: bool,
 }
 
 /// Outcome reported back from a worker thread.
@@ -72,6 +72,7 @@ enum WorkerEvent {
 struct UnitOutcome {
     artifact: Option<PathBuf>,
     meta_artifact: Option<PathBuf>,
+    fingerprint: UnitFingerprint,
     script_output: Option<BuildScriptOutput>,
     rebuilt: bool,
 }
@@ -82,9 +83,14 @@ struct UnitMeta {
     is_local: bool,
     profile_settings: ProfileSettings,
     unit_hash: String,
+    cas_action_key: Option<String>,
     direct_deps: Vec<usize>,
     build_script_dep: Option<usize>,
+    /// Upstream `build.rs` units of direct normal dependencies whose `links`
+    /// metadata must be available before this build script runs.
+    linked_script_deps: Vec<usize>,
     transitive_lib_deps: Vec<usize>,
+    dependents: Vec<usize>,
     priority: usize,
     deps_dir: PathBuf,
     fingerprint_path: PathBuf,
@@ -95,11 +101,13 @@ struct UnitMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnitState {
     Pending,
+    Queued,
     Running,
     Done,
 }
 
-/// Executes `plan` in parallel with pipelining and fingerprint skipping.
+/// Executes `plan` in parallel with pipelining, local fingerprint skipping,
+/// and global BLAKE3 AC/CAS reuse.
 #[allow(clippy::too_many_lines)] // scheduler state machine kept together for clarity
 pub(crate) fn execute_plan(
     plan: &BuildPlan,
@@ -127,6 +135,8 @@ pub(crate) fn execute_plan(
     let toolchain_fp = toolchain.fingerprint();
     let jobs = jobs.max(1);
     let jobserver = jobserver::Client::new(jobs).ok();
+    let cas = Cas::new(PkgConfig::from_env().home.join("cache").join("cas"));
+    let hash_cache = HashCache::default();
 
     let metas = build_unit_metas(plan, mode, &deps_dir, &fp_dir, &rustflags, &toolchain_fp);
     let count = plan.units.len();
@@ -141,203 +151,243 @@ pub(crate) fn execute_plan(
     let mut meta_paths: Vec<Option<PathBuf>> = vec![None; count];
     let mut link_artifacts: Vec<Option<PathBuf>> = vec![None; count];
     let mut rebuilt_flags = vec![false; count];
+    let mut config_hashes: Vec<Option<String>> = vec![None; count];
+    let mut combined_hashes: Vec<Option<String>> = vec![None; count];
     let mut script_outputs: BTreeMap<PackageKey, BuildScriptOutput> = BTreeMap::new();
     let mut cached_count = 0usize;
     let mut compiled_count = 0usize;
     let mut in_flight = 0usize;
+    let mut ready_heap: BinaryHeap<(usize, Reverse<usize>)> = BinaryHeap::new();
+    let mut deferred: Vec<usize> = Vec::new();
+
+    for index in 0..count {
+        if is_ready(
+            index,
+            &plan.units,
+            &metas,
+            &states,
+            &meta_paths,
+            &link_artifacts,
+        ) {
+            states[index] = UnitState::Queued;
+            ready_heap.push((metas[index].priority, Reverse(index)));
+        }
+    }
 
     let (tx, rx) = mpsc::channel::<WorkerEvent>();
 
     std::thread::scope(|scope| -> Result<(), BuildError> {
         loop {
-            // Try to launch or cache-skip every ready unit, prioritizing the
-            // longest critical path first.
-            loop {
-                let mut ready: Vec<usize> = (0..count)
-                    .filter(|&index| {
-                        states[index] == UnitState::Pending
-                            && is_ready(
+            while let Some((_, Reverse(index))) = ready_heap.pop() {
+                if states[index] != UnitState::Queued {
+                    continue;
+                }
+
+                let unit = &plan.units[index];
+                let meta = &metas[index];
+
+                let any_dep_rebuilt = meta
+                    .direct_deps
+                    .iter()
+                    .chain(meta.build_script_dep.iter())
+                    .chain(meta.linked_script_deps.iter())
+                    .any(|&dep| rebuilt_flags[dep]);
+
+                let dep_hashes_ready = meta
+                    .direct_deps
+                    .iter()
+                    .chain(meta.build_script_dep.iter())
+                    .chain(meta.linked_script_deps.iter())
+                    .all(|&dep| combined_hashes[dep].is_some());
+
+                let dep_config_hashes: Vec<String> = meta
+                    .direct_deps
+                    .iter()
+                    .chain(meta.build_script_dep.iter())
+                    .chain(meta.linked_script_deps.iter())
+                    .filter_map(|&dep| combined_hashes[dep].clone())
+                    .collect();
+
+                let script_output = if unit.crate_type == CrateType::BuildScript {
+                    None
+                } else {
+                    script_outputs.get(&unit.package).cloned()
+                };
+
+                let config_hash = compute_config_hash(
+                    &meta.unit_hash,
+                    script_output.as_ref(),
+                    &dep_config_hashes,
+                );
+
+                // Fast path 1: local fingerprint hit (no dependency rebuilt).
+                if !any_dep_rebuilt && dep_hashes_ready {
+                    if let Some(saved) = load_fingerprint(&meta.fingerprint_path) {
+                        if is_fresh(&saved, &config_hash, &unit.package_root, &hash_cache) {
+                            mark_cached(
+                                index,
+                                unit,
+                                meta,
+                                config_hash,
+                                saved,
+                                &mut states,
+                                &mut cached_count,
+                                &mut rebuilt_flags,
+                                &mut config_hashes,
+                                &mut combined_hashes,
+                                &mut link_artifacts,
+                                &mut meta_paths,
+                                &mut script_outputs,
+                            );
+                            enqueue_dependents(
                                 index,
                                 &plan.units,
                                 &metas,
-                                &states,
+                                &mut states,
                                 &meta_paths,
                                 &link_artifacts,
-                            )
-                    })
-                    .collect();
-
-                if ready.is_empty() {
-                    break;
-                }
-
-                ready.sort_by(|&left, &right| {
-                    metas[right]
-                        .priority
-                        .cmp(&metas[left].priority)
-                        .then_with(|| left.cmp(&right))
-                });
-
-                let mut progressed = false;
-
-                for index in ready {
-                    let unit = &plan.units[index];
-                    let meta = &metas[index];
-
-                    let any_dep_rebuilt = meta
-                        .direct_deps
-                        .iter()
-                        .chain(meta.build_script_dep.iter())
-                        .any(|&dep| rebuilt_flags[dep]);
-
-                    // A dependency that is still running is guaranteed to be
-                    // rebuilt, so freshness can only be checked once every
-                    // dependency is Done.
-                    let dep_hashes_ready = meta
-                        .direct_deps
-                        .iter()
-                        .chain(meta.build_script_dep.iter())
-                        .all(|&dep| states[dep] == UnitState::Done);
-
-                    // Dependency unit hashes are stable across runs (they only
-                    // depend on the plan), unlike hashes of compiled inputs,
-                    // which are not known yet while a dependency is still
-                    // pipelining. Rebuilt dependencies are handled separately
-                    // through `any_dep_rebuilt`.
-                    let dep_config_hashes: Vec<String> = meta
-                        .direct_deps
-                        .iter()
-                        .chain(meta.build_script_dep.iter())
-                        .map(|&dep| metas[dep].unit_hash.clone())
-                        .collect();
-
-                    let script_output = if unit.crate_type == CrateType::BuildScript {
-                        None
-                    } else {
-                        script_outputs.get(&unit.package).cloned()
-                    };
-
-                    let config_hash = compute_config_hash(
-                        &meta.unit_hash,
-                        script_output.as_ref(),
-                        &dep_config_hashes,
-                    );
-
-                    // Fast path: when no dependency was rebuilt, check the saved
-                    // fingerprint synchronously on the coordinator thread.
-                    let saved = if !any_dep_rebuilt && dep_hashes_ready {
-                        load_fingerprint(&meta.fingerprint_path)
-                    } else {
-                        None
-                    };
-
-                    if let Some(saved) = saved {
-                        if is_fresh(&saved, &config_hash, &unit.package_root) {
-                            states[index] = UnitState::Done;
-                            cached_count += 1;
-                            rebuilt_flags[index] = false;
-                            if let Some(first_artifact) = saved.artifacts.first() {
-                                link_artifacts[index] = Some(PathBuf::from(first_artifact));
-                            }
-                            if (meta.mode == BuildMode::Build && unit.crate_type == CrateType::Lib)
-                                || (meta.mode == BuildMode::Check
-                                    && matches!(
-                                        unit.crate_type,
-                                        CrateType::Lib | CrateType::ProcMacro
-                                    ))
-                            {
-                                meta_paths[index] = Some(meta.meta_artifact_path.clone());
-                            }
-                            if unit.crate_type == CrateType::BuildScript {
-                                if let Some(saved_script) = saved.script_output {
-                                    script_outputs
-                                        .insert(unit.package.clone(), saved_script.into());
-                                }
-                            }
-                            progressed = true;
+                                &mut ready_heap,
+                            );
                             continue;
                         }
                     }
-
-                    if in_flight >= jobs {
-                        continue;
-                    }
-
-                    // If only a build script's rerun-if-changed/env watch went stale
-                    // while its compiled binary and inputs are unchanged, skip rustc
-                    // and only re-run the existing executable.
-                    let run_script_only = unit.crate_type == CrateType::BuildScript
-                        && !any_dep_rebuilt
-                        && dep_hashes_ready
-                        && load_fingerprint(&meta.fingerprint_path).is_some_and(|saved| {
-                            saved.config_hash == config_hash
-                                && !saved.artifacts.is_empty()
-                                && saved.artifacts.iter().all(|p| Path::new(p).is_file())
-                                && saved.inputs.iter().all(|(p, expected)| {
-                                    crate::fingerprint::hash_path(Path::new(p)).ok().as_ref()
-                                        == Some(expected)
-                                })
-                        });
-
-                    let extern_paths = build_extern_paths(
-                        unit,
-                        meta,
-                        &plan.units,
-                        &metas,
-                        &meta_paths,
-                        &link_artifacts,
-                    )?;
-
-                    let (transitive_link_libs, transitive_link_search) =
-                        collect_transitive_link_flags(unit, meta, &plan.units, &script_outputs);
-
-                    let out_dir = if unit.crate_type != CrateType::BuildScript
-                        && script_outputs.contains_key(&unit.package)
-                    {
-                        Some(plan.build_out_dir(&unit.package))
-                    } else {
-                        None
-                    };
-
-                    let job = UnitJob {
-                        index,
-                        unit: unit.clone(),
-                        unit_hash: meta.unit_hash.clone(),
-                        config_hash,
-                        mode: meta.mode,
-                        is_local: meta.is_local,
-                        profile_settings: meta.profile_settings.clone(),
-                        rustflags: rustflags.clone(),
-                        deps_dir: meta.deps_dir.clone(),
-                        incremental_dir: incremental_dir.clone(),
-                        fingerprint_path: meta.fingerprint_path.clone(),
-                        dep_info_path: meta.dep_info_path.clone(),
-                        extern_paths,
-                        script_output,
-                        transitive_link_libs,
-                        transitive_link_search,
-                        out_dir,
-                        run_script_only,
-                        skip_compile: false,
-                    };
-
-                    states[index] = UnitState::Running;
-                    in_flight += 1;
-                    progressed = true;
-
-                    let tx_worker = tx.clone();
-                    let jobserver_ref = jobserver.as_ref();
-                    scope.spawn(move || {
-                        let result = run_unit_job(plan, toolchain, &job, jobserver_ref, &tx_worker);
-                        let _ = tx_worker.send(WorkerEvent::Finished {
-                            index,
-                            result: Box::new(result),
-                        });
-                    });
                 }
 
-                if !progressed {
-                    break;
+                // Fast path 2: global BLAKE3 AC/CAS hit for registry libraries
+                // and proc-macros without build scripts (shared across worktrees).
+                if let Some(cas_key) = &meta.cas_action_key {
+                    if let Ok(Some(restored)) = cas.restore_action(cas_key, &meta.deps_dir) {
+                        let link_path = restored.get("link").cloned();
+                        let meta_path = restored.get("meta").cloned();
+                        let dep_info_path = restored.get("dep-info").cloned();
+                        if let Some(primary) = link_path.as_ref().or(meta_path.as_ref()) {
+                            let inputs = hash_inputs(
+                                dep_info_path.as_deref().unwrap_or(&meta.dep_info_path),
+                                &unit.src_path,
+                                &hash_cache,
+                            );
+                            let mut artifacts = vec![primary.to_string_lossy().into_owned()];
+                            if let Some(meta_file) = &meta_path {
+                                let meta_str = meta_file.to_string_lossy().into_owned();
+                                if !artifacts.contains(&meta_str) {
+                                    artifacts.push(meta_str);
+                                }
+                            }
+                            let saved = UnitFingerprint {
+                                config_hash: config_hash.clone(),
+                                inputs,
+                                artifacts,
+                                script_output: None,
+                                watched_env: BTreeMap::default(),
+                                watched_paths: BTreeMap::default(),
+                            };
+                            let _ = save_fingerprint(&meta.fingerprint_path, &saved);
+                            mark_cached(
+                                index,
+                                unit,
+                                meta,
+                                config_hash,
+                                saved,
+                                &mut states,
+                                &mut cached_count,
+                                &mut rebuilt_flags,
+                                &mut config_hashes,
+                                &mut combined_hashes,
+                                &mut link_artifacts,
+                                &mut meta_paths,
+                                &mut script_outputs,
+                            );
+                            enqueue_dependents(
+                                index,
+                                &plan.units,
+                                &metas,
+                                &mut states,
+                                &meta_paths,
+                                &link_artifacts,
+                                &mut ready_heap,
+                            );
+                            continue;
+                        }
+                    }
+                }
+
+                if in_flight >= jobs {
+                    deferred.push(index);
+                    continue;
+                }
+
+                let run_script_only = unit.crate_type == CrateType::BuildScript
+                    && !any_dep_rebuilt
+                    && dep_hashes_ready
+                    && load_fingerprint(&meta.fingerprint_path).is_some_and(|saved| {
+                        saved.config_hash == config_hash
+                            && !saved.artifacts.is_empty()
+                            && saved.artifacts.iter().all(|p| Path::new(p).is_file())
+                            && saved.inputs.iter().all(|(p, expected)| {
+                                hash_cache.hash_path(Path::new(p)).ok().as_ref() == Some(expected)
+                            })
+                    });
+
+                let extern_paths =
+                    build_extern_paths(unit, meta, &plan.units, &meta_paths, &link_artifacts)?;
+                let (transitive_link_libs, transitive_link_search) =
+                    collect_transitive_link_flags(unit, meta, &plan.units, &script_outputs);
+                let dep_metadata = if unit.crate_type == CrateType::BuildScript {
+                    collect_dep_metadata(unit, meta, &plan.units, &script_outputs)
+                } else {
+                    Vec::new()
+                };
+                let out_dir = if unit.crate_type != CrateType::BuildScript
+                    && script_outputs.contains_key(&unit.package)
+                {
+                    Some(plan.build_out_dir(&unit.package))
+                } else {
+                    None
+                };
+
+                let job = UnitJob {
+                    index,
+                    unit,
+                    meta,
+                    config_hash,
+                    rustflags: &rustflags,
+                    incremental_dir: &incremental_dir,
+                    extern_paths,
+                    script_output,
+                    dep_metadata,
+                    transitive_link_libs,
+                    transitive_link_search,
+                    out_dir,
+                    run_script_only,
+                };
+
+                states[index] = UnitState::Running;
+                in_flight += 1;
+
+                let tx_worker = tx.clone();
+                let jobserver_ref = jobserver.as_ref();
+                let cas_ref = &cas;
+                let hash_cache_ref = &hash_cache;
+                scope.spawn(move || {
+                    let result = run_unit_job(
+                        plan,
+                        toolchain,
+                        &job,
+                        jobserver_ref,
+                        cas_ref,
+                        hash_cache_ref,
+                        &tx_worker,
+                    );
+                    let _ = tx_worker.send(WorkerEvent::Finished {
+                        index,
+                        result: Box::new(result),
+                    });
+                });
+            }
+
+            for index in deferred.drain(..) {
+                if states[index] == UnitState::Queued {
+                    ready_heap.push((metas[index].priority, Reverse(index)));
                 }
             }
 
@@ -358,6 +408,15 @@ pub(crate) fn execute_plan(
             match event {
                 WorkerEvent::MetadataReady { index, path } => {
                     meta_paths[index] = Some(path);
+                    enqueue_dependents(
+                        index,
+                        &plan.units,
+                        &metas,
+                        &mut states,
+                        &meta_paths,
+                        &link_artifacts,
+                        &mut ready_heap,
+                    );
                 }
                 WorkerEvent::Finished { index, result } => {
                     in_flight -= 1;
@@ -369,8 +428,8 @@ pub(crate) fn execute_plan(
                     } else {
                         cached_count += 1;
                     }
-                    if let Some(meta) = outcome.meta_artifact {
-                        meta_paths[index] = Some(meta);
+                    if let Some(meta_path) = outcome.meta_artifact {
+                        meta_paths[index] = Some(meta_path);
                     }
                     if let Some(artifact) = outcome.artifact {
                         link_artifacts[index] = Some(artifact);
@@ -378,6 +437,17 @@ pub(crate) fn execute_plan(
                     if let Some(script_output) = outcome.script_output {
                         script_outputs.insert(plan.units[index].package.clone(), script_output);
                     }
+                    config_hashes[index] = Some(outcome.fingerprint.config_hash.clone());
+                    combined_hashes[index] = Some(combined_fingerprint_hash(&outcome.fingerprint));
+                    enqueue_dependents(
+                        index,
+                        &plan.units,
+                        &metas,
+                        &mut states,
+                        &meta_paths,
+                        &link_artifacts,
+                        &mut ready_heap,
+                    );
                 }
             }
         }
@@ -387,6 +457,62 @@ pub(crate) fn execute_plan(
         compiled: compiled_count,
         cached: cached_count,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mark_cached(
+    index: usize,
+    unit: &Unit,
+    meta: &UnitMeta,
+    config_hash: String,
+    saved: UnitFingerprint,
+    states: &mut [UnitState],
+    cached_count: &mut usize,
+    rebuilt_flags: &mut [bool],
+    config_hashes: &mut [Option<String>],
+    combined_hashes: &mut [Option<String>],
+    link_artifacts: &mut [Option<PathBuf>],
+    meta_paths: &mut [Option<PathBuf>],
+    script_outputs: &mut BTreeMap<PackageKey, BuildScriptOutput>,
+) {
+    states[index] = UnitState::Done;
+    *cached_count += 1;
+    rebuilt_flags[index] = false;
+    config_hashes[index] = Some(config_hash);
+    combined_hashes[index] = Some(combined_fingerprint_hash(&saved));
+    if let Some(first_artifact) = saved.artifacts.first() {
+        link_artifacts[index] = Some(PathBuf::from(first_artifact));
+    }
+    if (meta.mode == BuildMode::Build && unit.crate_type == CrateType::Lib)
+        || (meta.mode == BuildMode::Check
+            && matches!(unit.crate_type, CrateType::Lib | CrateType::ProcMacro))
+    {
+        meta_paths[index] = Some(meta.meta_artifact_path.clone());
+    }
+    if unit.crate_type == CrateType::BuildScript {
+        if let Some(saved_script) = saved.script_output {
+            script_outputs.insert(unit.package.clone(), saved_script.into());
+        }
+    }
+}
+
+fn enqueue_dependents(
+    completed: usize,
+    units: &[Unit],
+    metas: &[UnitMeta],
+    states: &mut [UnitState],
+    meta_paths: &[Option<PathBuf>],
+    link_artifacts: &[Option<PathBuf>],
+    ready_heap: &mut BinaryHeap<(usize, Reverse<usize>)>,
+) {
+    for &dep_of in &metas[completed].dependents {
+        if states[dep_of] == UnitState::Pending
+            && is_ready(dep_of, units, metas, states, meta_paths, link_artifacts)
+        {
+            states[dep_of] = UnitState::Queued;
+            ready_heap.push((metas[dep_of].priority, Reverse(dep_of)));
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)] // one linear graph metadata pass
@@ -416,6 +542,7 @@ fn build_unit_metas(
 
     let mut direct_deps_all: Vec<Vec<usize>> = Vec::with_capacity(count);
     let mut build_script_deps: Vec<Option<usize>> = Vec::with_capacity(count);
+    let mut linked_script_deps_all: Vec<Vec<usize>> = Vec::with_capacity(count);
     let mut unit_modes: Vec<BuildMode> = Vec::with_capacity(count);
     let mut profile_settings_all: Vec<ProfileSettings> = Vec::with_capacity(count);
 
@@ -450,10 +577,20 @@ fn build_unit_metas(
             script_unit_by_pkg.get(&unit.package).copied()
         };
         build_script_deps.push(script_dep);
+
+        let mut linked_scripts = Vec::new();
+        if unit.crate_type == CrateType::BuildScript {
+            for dep_pkg in &unit.linked_dependencies {
+                if let Some(&script_index) = script_unit_by_pkg.get(dep_pkg) {
+                    if !linked_scripts.contains(&script_index) {
+                        linked_scripts.push(script_index);
+                    }
+                }
+            }
+        }
+        linked_script_deps_all.push(linked_scripts);
     }
 
-    // Compute transitive lib dependencies so linking binaries/proc-macros waits
-    // for every upstream `.rlib` even when intermediate libs started via `.rmeta`.
     let mut transitive_lib_deps_all: Vec<Vec<usize>> = vec![Vec::new(); count];
     for index in 0..count {
         let mut seen = BTreeSet::new();
@@ -468,15 +605,22 @@ fn build_unit_metas(
         transitive_lib_deps_all[index] = seen.into_iter().collect();
     }
 
-    // Compute critical-path priority: longest chain of dependents plus a slight
-    // boost for build scripts and proc-macros.
+    // Track direct and transitive wake-up edges so `enqueue_dependents` wakes
+    // linking binaries/proc-macros as soon as any transitive `.rlib` finishes.
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
     for index in 0..count {
-        for &dep in &direct_deps_all[index] {
-            dependents[dep].push(index);
-        }
+        let mut notify: BTreeSet<usize> = direct_deps_all[index].iter().copied().collect();
         if let Some(script_dep) = build_script_deps[index] {
-            dependents[script_dep].push(index);
+            notify.insert(script_dep);
+        }
+        for &linked_script in &linked_script_deps_all[index] {
+            notify.insert(linked_script);
+        }
+        for &trans in &transitive_lib_deps_all[index] {
+            notify.insert(trans);
+        }
+        for dep in notify {
+            dependents[dep].push(index);
         }
     }
 
@@ -494,8 +638,8 @@ fn build_unit_metas(
         priority[index] = 1 + max_child + role_bonus;
     }
 
-    // Units are in topological order, so every dependency hash is already computed.
     let mut unit_hashes: Vec<String> = Vec::with_capacity(count);
+    let mut cas_keys: Vec<Option<String>> = Vec::with_capacity(count);
     let mut metas = Vec::with_capacity(count);
 
     for index in 0..count {
@@ -521,6 +665,26 @@ fn build_unit_metas(
         );
         unit_hashes.push(unit_hash.clone());
 
+        let is_local = unit.package.source.is_none();
+        let cas_eligible = !is_local
+            && matches!(unit.crate_type, CrateType::Lib | CrateType::ProcMacro)
+            && build_script_deps[index].is_none()
+            && direct_deps_all[index]
+                .iter()
+                .all(|&dep| cas_keys[dep].is_some());
+        let cas_action_key = if cas_eligible {
+            pool_checksum_for_root(&unit.package_root).map(|checksum| {
+                let dep_cas: Vec<Option<String>> = direct_deps_all[index]
+                    .iter()
+                    .map(|&dep| cas_keys[dep].clone())
+                    .collect();
+                compute_cas_action_key(&unit_hash, &checksum, &dep_cas)
+            })
+        } else {
+            None
+        };
+        cas_keys.push(cas_action_key.clone());
+
         let dep_info_path = deps_dir.join(format!("{}-{unit_hash}.d", unit.crate_name));
         let fingerprint_path = fp_dir.join(format!("{}-{unit_hash}.json", unit.crate_name));
         let meta_artifact_path =
@@ -528,12 +692,15 @@ fn build_unit_metas(
 
         metas.push(UnitMeta {
             mode: effective_mode,
-            is_local: unit.package.source.is_none(),
+            is_local,
             profile_settings: profile_settings_all[index].clone(),
             unit_hash,
+            cas_action_key,
             direct_deps: direct_deps_all[index].clone(),
             build_script_dep: build_script_deps[index],
+            linked_script_deps: linked_script_deps_all[index].clone(),
             transitive_lib_deps: transitive_lib_deps_all[index].clone(),
+            dependents: dependents[index].clone(),
             priority: priority[index],
             deps_dir: deps_dir.to_path_buf(),
             fingerprint_path,
@@ -593,6 +760,14 @@ fn is_ready(
         }
     }
 
+    if !meta
+        .linked_script_deps
+        .iter()
+        .all(|&dep| states[dep] == UnitState::Done)
+    {
+        return false;
+    }
+
     let needs_full_link = meta.mode == BuildMode::Build
         && matches!(
             unit.crate_type,
@@ -624,7 +799,6 @@ fn build_extern_paths(
     unit: &Unit,
     meta: &UnitMeta,
     units: &[Unit],
-    metas: &[UnitMeta],
     meta_paths: &[Option<PathBuf>],
     link_artifacts: &[Option<PathBuf>],
 ) -> Result<Vec<(String, PathBuf)>, BuildError> {
@@ -666,7 +840,6 @@ fn build_extern_paths(
         externs.push((dependency.extern_name.clone(), path));
     }
 
-    let _ = metas;
     Ok(externs)
 }
 
@@ -709,17 +882,46 @@ fn collect_transitive_link_flags(
     (libs, search)
 }
 
+/// Collects `DEP_<LINKS>_<KEY>` environment variables from direct normal
+/// dependencies whose manifest declares `links = "..."`.
+fn collect_dep_metadata(
+    _unit: &Unit,
+    meta: &UnitMeta,
+    units: &[Unit],
+    script_outputs: &BTreeMap<PackageKey, BuildScriptOutput>,
+) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    for &script_index in &meta.linked_script_deps {
+        let dep = &units[script_index];
+        let Some(links) = &dep.links else {
+            continue;
+        };
+        let Some(output) = script_outputs.get(&dep.package) else {
+            continue;
+        };
+        let links_prefix = links.replace('-', "_").to_ascii_uppercase();
+        for (key, value) in &output.metadata {
+            let key_upper = key.replace('-', "_").to_ascii_uppercase();
+            env.push((format!("DEP_{links_prefix}_{key_upper}"), value.clone()));
+        }
+    }
+    env
+}
+
 #[allow(clippy::too_many_lines)] // one rustc + optional build.rs execution
 fn run_unit_job(
     plan: &BuildPlan,
     toolchain: &Toolchain,
-    job: &UnitJob,
+    job: &UnitJob<'_>,
     jobserver: Option<&jobserver::Client>,
+    cas: &Cas,
+    hash_cache: &HashCache,
     tx: &mpsc::Sender<WorkerEvent>,
 ) -> Result<UnitOutcome, BuildError> {
-    let unit = &job.unit;
+    let unit = job.unit;
+    let meta = job.meta;
     let is_binary_output = matches!(unit.crate_type, CrateType::Bin | CrateType::BuildScript)
-        && job.mode == BuildMode::Build;
+        && meta.mode == BuildMode::Build;
 
     if let Some(parent) = unit.output.as_deref().and_then(Path::parent) {
         std::fs::create_dir_all(parent).map_err(|source| BuildError::Io {
@@ -731,7 +933,7 @@ fn run_unit_job(
     let mut emitted_link: Option<PathBuf> = None;
     let mut emitted_meta: Option<PathBuf> = None;
 
-    if !job.skip_compile && !job.run_script_only {
+    if !job.run_script_only {
         let mut command = Command::new(toolchain.rustc());
         if let Some(server) = jobserver {
             server.configure(&mut command);
@@ -750,13 +952,11 @@ fn run_unit_job(
                 CrateType::Bin | CrateType::BuildScript => "bin",
             })
             .arg("-C")
-            .arg(format!("metadata={}", job.unit_hash))
-            .arg("-C")
-            .arg(format!("extra-filename=-{}", job.unit_hash))
+            .arg(format!("metadata={}", meta.unit_hash))
             .arg("--error-format=json")
             .arg("--json=artifacts,diagnostic-rendered-ansi")
             .arg("-L")
-            .arg(format!("dependency={}", job.deps_dir.display()))
+            .arg(format!("dependency={}", meta.deps_dir.display()))
             .env("CARGO_MANIFEST_DIR", &unit.package_root)
             .env("CARGO_PKG_NAME", &unit.package.name)
             .env("CARGO_PKG_VERSION", crate::package_version(&unit.package))
@@ -773,33 +973,47 @@ fn run_unit_job(
                 crate::version_part(&unit.package, 2),
             );
 
-        if !job.is_local {
+        if !meta.is_local {
             command.arg("--cap-lints").arg("allow");
+            if meta.cas_action_key.is_some() {
+                command.arg("--remap-path-prefix").arg(format!(
+                    "{}=/openbuild/src/{}-{}",
+                    unit.package_root.display(),
+                    unit.crate_name,
+                    meta.unit_hash
+                ));
+            }
         }
 
-        match (unit.crate_type, job.mode) {
+        match (unit.crate_type, meta.mode) {
             (CrateType::Lib, BuildMode::Build) => {
                 command
+                    .arg("-C")
+                    .arg(format!("extra-filename=-{}", meta.unit_hash))
                     .arg("--emit=dep-info,metadata,link")
                     .arg("--out-dir")
-                    .arg(&job.deps_dir);
+                    .arg(&meta.deps_dir);
             }
             (CrateType::ProcMacro, BuildMode::Build) => {
                 command
+                    .arg("-C")
+                    .arg(format!("extra-filename=-{}", meta.unit_hash))
                     .arg("--emit=dep-info,link")
                     .arg("--out-dir")
-                    .arg(&job.deps_dir);
+                    .arg(&meta.deps_dir);
             }
             (_, BuildMode::Check) => {
                 command
+                    .arg("-C")
+                    .arg(format!("extra-filename=-{}", meta.unit_hash))
                     .arg("--emit=dep-info,metadata")
                     .arg("--out-dir")
-                    .arg(&job.deps_dir);
+                    .arg(&meta.deps_dir);
             }
             (CrateType::Bin | CrateType::BuildScript, BuildMode::Build) => {
                 command.arg(format!(
                     "--emit=dep-info={},link",
-                    job.dep_info_path.display()
+                    meta.dep_info_path.display()
                 ));
                 if let Some(output) = &unit.output {
                     command.arg("-o").arg(output);
@@ -813,19 +1027,19 @@ fn run_unit_job(
 
         command
             .arg("-C")
-            .arg(format!("opt-level={}", job.profile_settings.opt_level))
+            .arg(format!("opt-level={}", meta.profile_settings.opt_level))
             .arg("-C")
-            .arg(format!("debuginfo={}", job.profile_settings.debuginfo));
+            .arg(format!("debuginfo={}", meta.profile_settings.debuginfo));
 
-        if let Some(cgu) = job.profile_settings.codegen_units {
+        if let Some(cgu) = meta.profile_settings.codegen_units {
             command.arg("-C").arg(format!("codegen-units={cgu}"));
         }
-        if let Some(lto) = &job.profile_settings.lto {
+        if let Some(lto) = &meta.profile_settings.lto {
             command.arg("-C").arg(format!("lto={lto}"));
         }
-        if job.is_local && job.profile_settings.incremental && job.mode == BuildMode::Build {
-            std::fs::create_dir_all(&job.incremental_dir).map_err(|source| BuildError::Io {
-                path: job.incremental_dir.clone(),
+        if meta.is_local && meta.profile_settings.incremental && meta.mode == BuildMode::Build {
+            std::fs::create_dir_all(job.incremental_dir).map_err(|source| BuildError::Io {
+                path: job.incremental_dir.to_path_buf(),
                 source,
             })?;
             command
@@ -833,7 +1047,7 @@ fn run_unit_job(
                 .arg(format!("incremental={}", job.incremental_dir.display()));
         }
 
-        for flag in &job.rustflags {
+        for flag in job.rustflags {
             command.arg(flag);
         }
 
@@ -890,7 +1104,7 @@ fn run_unit_job(
                     Ok(RustcMessage::Artifact { artifact, emit }) => {
                         let path = PathBuf::from(artifact);
                         if emit == "metadata" {
-                            if unit.crate_type == CrateType::Lib && job.mode == BuildMode::Build {
+                            if unit.crate_type == CrateType::Lib && meta.mode == BuildMode::Build {
                                 let _ = tx.send(WorkerEvent::MetadataReady {
                                     index: job.index,
                                     path: path.clone(),
@@ -934,7 +1148,7 @@ fn run_unit_job(
 
     let final_artifact = if is_binary_output {
         unit.output.clone().or(emitted_link)
-    } else if job.mode == BuildMode::Check {
+    } else if meta.mode == BuildMode::Check {
         emitted_meta.clone()
     } else {
         emitted_link
@@ -947,7 +1161,7 @@ fn run_unit_job(
     }
 
     let script_output = if unit.crate_type == CrateType::BuildScript {
-        let output = plan.run_build_script(unit, toolchain, jobserver)?;
+        let output = plan.run_build_script(unit, toolchain, jobserver, &job.dep_metadata)?;
         for warning in &output.warnings {
             eprintln!("warning({}): {warning}", unit.package.name);
         }
@@ -956,7 +1170,7 @@ fn run_unit_job(
         None
     };
 
-    let inputs = hash_inputs(&job.dep_info_path, &unit.src_path);
+    let inputs = hash_inputs(&meta.dep_info_path, &unit.src_path, hash_cache);
     let mut artifacts = Vec::new();
     if let Some(path) = &final_artifact {
         artifacts.push(path.to_string_lossy().into_owned());
@@ -968,9 +1182,31 @@ fn run_unit_job(
         }
     }
 
+    // Publish eligible registry artifacts into the global AC/CAS only when
+    // every discovered input is strictly confined to the immutable source dir.
+    if let Some(cas_key) = &meta.cas_action_key {
+        if inputs_confined_to_root(&inputs, &unit.package_root) {
+            let mut outputs: Vec<(&str, &Path)> = Vec::new();
+            if let Some(link) = &final_artifact {
+                outputs.push(("link", link.as_path()));
+            }
+            if let Some(meta_path) = &emitted_meta {
+                outputs.push(("meta", meta_path.as_path()));
+            }
+            if meta.dep_info_path.is_file() {
+                outputs.push(("dep-info", meta.dep_info_path.as_path()));
+            }
+            if !outputs.is_empty() {
+                if let Err(error) = cas.put_action(cas_key, &outputs) {
+                    eprintln!("warning: failed to store CAS entry `{cas_key}`: {error}");
+                }
+            }
+        }
+    }
+
     let (watched_paths, watched_env) = script_output
         .as_ref()
-        .map(|output| snapshot_build_script_watches(&unit.package_root, output))
+        .map(|output| snapshot_build_script_watches(&unit.package_root, output, hash_cache))
         .unwrap_or_default();
 
     let fingerprint = UnitFingerprint {
@@ -982,22 +1218,18 @@ fn run_unit_job(
         watched_paths,
     };
 
-    if let Err(error) = save_fingerprint(&job.fingerprint_path, &fingerprint) {
+    if let Err(error) = save_fingerprint(&meta.fingerprint_path, &fingerprint) {
         eprintln!(
             "warning: failed to persist fingerprint `{}`: {error}",
-            job.fingerprint_path.display()
+            meta.fingerprint_path.display()
         );
     }
 
     Ok(UnitOutcome {
         artifact: final_artifact,
         meta_artifact: emitted_meta,
+        fingerprint,
         script_output,
         rebuilt: true,
     })
-}
-
-#[allow(dead_code)] // kept for clarity when inspecting build script outputs
-pub(crate) fn parse_script_stdout(stdout: &str) -> BuildScriptOutput {
-    parse_output(stdout)
 }

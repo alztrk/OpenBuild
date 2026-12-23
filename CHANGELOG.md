@@ -36,3 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `build-override` defaults, incremental builds for local debug units,
   `--cap-lints allow` for registry dependencies, and `-j` / `--jobs` on
   `build`, `check`, and `run`.
+- Phase 3 & follow-up optimizations: global BLAKE3 action cache and
+  content-addressed blob store (`openbuild-cas`) with atomic writes,
+  hardlink/copy materialization, `--remap-path-prefix` cross-project registry
+  artifact reuse, fail-open gates, parallel sparse index prefetching during
+  PubGrub resolution, `package.links` / `DEP_<LINKS>_<KEY>` build script
+  metadata propagation, per-build hash memoization, zero-clone scoped worker
+  borrows, and adjacency-based ready-queue scheduling.

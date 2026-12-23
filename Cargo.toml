@@ -23,6 +23,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # External shared dependencies.
+blake3 = "1"
 cfg-expr = { version = "0.20", features = ["targets"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 gix = { version = "0.84", default-features = false, features = [
@@ -46,6 +47,7 @@ tempfile = "3"
 # Internal crates. Edges follow the layered architecture documented in
 # ARCHITECTURE.md and must stay acyclic.
 openbuild-buildscript = { path = "crates/openbuild-buildscript", version = "0.1.0" }
+openbuild-cas = { path = "crates/openbuild-cas", version = "0.1.0" }
 openbuild-manifest = { path = "crates/openbuild-manifest", version = "0.1.0" }
 openbuild-pkg = { path = "crates/openbuild-pkg", version = "0.1.0" }
 openbuild-resolve = { path = "crates/openbuild-resolve", version = "0.1.0" }

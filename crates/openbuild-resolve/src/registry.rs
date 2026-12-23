@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use openbuild_manifest::DependencyKind;
@@ -65,7 +65,7 @@ struct EdgeRequest {
     /// Requirements declared for the dependency (intersected by PubGrub).
     reqs: Vec<VersionReq>,
     /// Features requested on the dependency.
-    features: std::collections::BTreeSet<String>,
+    features: BTreeSet<String>,
     /// Whether the dependency's default features are enabled.
     default_features: bool,
 }
@@ -163,9 +163,21 @@ pub fn resolve_registry(
     let mut requirements = requirements.to_vec();
     let cache: RefCell<BTreeMap<String, Option<Arc<[IndexVersion]>>>> =
         RefCell::new(BTreeMap::new());
+    let prefetched: RefCell<BTreeSet<String>> = RefCell::new(BTreeSet::new());
+    let prefetch_jobs = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+
+    let root_names: Vec<&str> = requirements.iter().map(|req| req.name.as_str()).collect();
+    prefetch_missing(index, &cache, &prefetched, &root_names, prefetch_jobs);
 
     for _ in 0..MAX_ROUNDS {
-        let provider = IndexProvider::new(index, &requirements, options, &cache);
+        let provider = IndexProvider::new(
+            index,
+            &requirements,
+            options,
+            &cache,
+            &prefetched,
+            prefetch_jobs,
+        );
         let selected = solve(&provider)?;
         let edges = provider.edges.take();
         let outcome = propagate_features(&provider, &selected, &edges, &requirements)?;
@@ -209,7 +221,7 @@ fn assemble(
     provider: &IndexProvider<'_>,
     selected: &Map<String, Version>,
     edges: &Edges,
-    activated: &BTreeMap<String, std::collections::BTreeSet<String>>,
+    activated: &BTreeMap<String, BTreeSet<String>>,
 ) -> RegistryResolution {
     let mut packages: Vec<RegistryPackage> = selected
         .iter()
@@ -226,8 +238,7 @@ fn assemble(
                 })
             });
 
-            let mut dependencies: std::collections::BTreeSet<String> =
-                std::collections::BTreeSet::new();
+            let mut dependencies: BTreeSet<String> = BTreeSet::new();
 
             let edge_names = edges
                 .get(&(name.clone(), version.clone()))
@@ -255,11 +266,35 @@ fn assemble(
     RegistryResolution { packages }
 }
 
+fn prefetch_missing(
+    index: &dyn PackageIndex,
+    cache: &RefCell<BTreeMap<String, Option<Arc<[IndexVersion]>>>>,
+    prefetched: &RefCell<BTreeSet<String>>,
+    names: &[&str],
+    jobs: usize,
+) {
+    let to_fetch: Vec<&str> = {
+        let cache = cache.borrow();
+        let mut seen = prefetched.borrow_mut();
+        names
+            .iter()
+            .copied()
+            .filter(|&name| !cache.contains_key(name) && seen.insert(name.to_owned()))
+            .collect()
+    };
+
+    if to_fetch.len() > 1 {
+        index.prefetch(&to_fetch, jobs);
+    }
+}
+
 struct IndexProvider<'a> {
     index: &'a dyn PackageIndex,
     requirements: &'a [RegistryRequirement],
     rust_version: Option<Version>,
     cache: &'a RefCell<BTreeMap<String, Option<Arc<[IndexVersion]>>>>,
+    prefetched: &'a RefCell<BTreeSet<String>>,
+    prefetch_jobs: usize,
     edges: RefCell<Edges>,
 }
 
@@ -269,12 +304,16 @@ impl<'a> IndexProvider<'a> {
         requirements: &'a [RegistryRequirement],
         options: &RegistryOptions,
         cache: &'a RefCell<BTreeMap<String, Option<Arc<[IndexVersion]>>>>,
+        prefetched: &'a RefCell<BTreeSet<String>>,
+        prefetch_jobs: usize,
     ) -> Self {
         Self {
             index,
             requirements,
             rust_version: options.rust_version.clone(),
             cache,
+            prefetched,
+            prefetch_jobs,
             edges: RefCell::new(BTreeMap::new()),
         }
     }
@@ -413,6 +452,15 @@ impl DependencyProvider for IndexProvider<'_> {
             edges.entry(name).or_default().merge(dependency);
         }
 
+        let dep_names: Vec<&str> = constraints.keys().map(String::as_str).collect();
+        prefetch_missing(
+            self.index,
+            self.cache,
+            self.prefetched,
+            &dep_names,
+            self.prefetch_jobs,
+        );
+
         self.edges
             .borrow_mut()
             .insert((package.clone(), version.clone()), edges);
@@ -426,7 +474,7 @@ struct FeatureOutcome {
     /// Requirements for optional dependencies that features activated.
     extra_requirements: Vec<RegistryRequirement>,
     /// Activated optional dependency edges per package.
-    activated: BTreeMap<String, std::collections::BTreeSet<String>>,
+    activated: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Propagates features over a solved graph and reports newly required
@@ -491,8 +539,8 @@ fn propagate_features(
 struct Propagation<'a, 'i> {
     provider: &'a IndexProvider<'i>,
     selected: &'a Map<String, Version>,
-    enabled: BTreeMap<String, std::collections::BTreeSet<String>>,
-    activated: BTreeMap<String, std::collections::BTreeSet<String>>,
+    enabled: BTreeMap<String, BTreeSet<String>>,
+    activated: BTreeMap<String, BTreeSet<String>>,
     extra: BTreeMap<(String, String), RegistryRequirement>,
     queue: VecDeque<(String, String)>,
 }
@@ -606,9 +654,9 @@ impl Propagation<'_, '_> {
 ///
 /// Used during version solving; features beyond the defaults are handled by
 /// [`propagate_features`] in a second pass.
-fn activated_optional_dependencies(entry: &IndexVersion) -> std::collections::BTreeSet<String> {
-    let mut enabled = std::collections::BTreeSet::new();
-    let mut expanded = std::collections::BTreeSet::new();
+fn activated_optional_dependencies(entry: &IndexVersion) -> BTreeSet<String> {
+    let mut enabled = BTreeSet::new();
+    let mut expanded = BTreeSet::new();
     let mut queue: Vec<String> = vec!["default".to_owned()];
 
     while let Some(item) = queue.pop() {

@@ -11,3 +11,10 @@ workspace = true
 
 [dependencies]
 openbuild-engine.workspace = true
+openbuild-manifest.workspace = true
+openbuild-resolve.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+openbuild-toolchain.workspace = true
+tempfile.workspace = true

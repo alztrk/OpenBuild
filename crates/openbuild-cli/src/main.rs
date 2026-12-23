@@ -4,6 +4,8 @@ mod build;
 mod clean;
 mod fetch;
 mod gc;
+mod ide;
+mod metadata;
 mod run;
 mod tree;
 
@@ -16,13 +18,15 @@ Reproducible builds, from manifest to artifact.
 Usage: openbuild [COMMAND] [OPTIONS]
 
 Commands:
-  tree   Display the dependency tree
-  fetch  Resolve and download dependencies
+  tree      Display the dependency tree
+  fetch     Resolve and download dependencies
   build  Compile the workspace
   check  Type-check the workspace
   run    Compile and run a binary
-  clean  Remove build artifacts
-  gc     Prune the global BLAKE3 AC/CAS cache
+  clean     Remove build artifacts
+  gc        Prune the global BLAKE3 AC/CAS cache
+  metadata  Print Cargo-compatible machine-readable metadata
+  ide       Editor integration (rust-project.json)
 
 Options:
   -h, --help     Print help
@@ -47,6 +51,8 @@ fn main() -> ExitCode {
         Some("run") => finish(run::run(&args[1..])),
         Some("clean") => finish(clean::run(&args[1..])),
         Some("gc") => finish(gc::run(&args[1..])),
+        Some("metadata") => finish(metadata::run(&args[1..])),
+        Some("ide") => finish(ide::run(&args[1..])),
         Some(other) => {
             eprintln!("error: unrecognized command `{other}`");
             eprintln!();

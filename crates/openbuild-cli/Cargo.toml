@@ -16,10 +16,13 @@ workspace = true
 [dependencies]
 openbuild-cas.workspace = true
 openbuild-engine.workspace = true
+openbuild-ide.workspace = true
 openbuild-manifest.workspace = true
 openbuild-pkg.workspace = true
 openbuild-resolve.workspace = true
 openbuild-toolchain.workspace = true
+
+serde_json.workspace = true
 
 [dev-dependencies]
 semver.workspace = true

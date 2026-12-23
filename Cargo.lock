@@ -1408,11 +1408,13 @@ version = "0.1.0"
 dependencies = [
  "openbuild-cas",
  "openbuild-engine",
+ "openbuild-ide",
  "openbuild-manifest",
  "openbuild-pkg",
  "openbuild-resolve",
  "openbuild-toolchain",
  "semver",
+ "serde_json",
  "tempfile",
 ]
 
@@ -1440,6 +1442,11 @@ name = "openbuild-ide"
 version = "0.1.0"
 dependencies = [
  "openbuild-engine",
+ "openbuild-manifest",
+ "openbuild-resolve",
+ "openbuild-toolchain",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

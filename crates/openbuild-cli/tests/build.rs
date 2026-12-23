@@ -988,3 +988,72 @@ fn gc_command_prunes_cas_and_supports_dry_run() {
         stdout(&pruned)
     );
 }
+
+#[test]
+fn metadata_command_prints_cargo_shaped_json() {
+    let dir = fixture("minimal-bin");
+    let project = path(&dir, "minimal-bin");
+
+    let output = run(&["metadata", "--manifest-path", &project]);
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("valid JSON");
+    assert_eq!(value["version"], 1);
+    assert_eq!(value["packages"].as_array().expect("packages").len(), 1);
+    assert_eq!(
+        value["workspace_members"]
+            .as_array()
+            .expect("members")
+            .len(),
+        1
+    );
+    assert_eq!(
+        value["resolve"]["nodes"].as_array().expect("nodes").len(),
+        1
+    );
+}
+
+#[test]
+fn metadata_no_deps_omits_resolve() {
+    let dir = fixture("minimal-bin");
+    let project = path(&dir, "minimal-bin");
+
+    let output = run(&["metadata", "--manifest-path", &project, "--no-deps"]);
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("valid JSON");
+    assert!(value["resolve"].is_null());
+}
+
+#[test]
+fn ide_writes_rust_project_json() {
+    let dir = fixture("mini-workspace");
+    let project = path(&dir, "mini-workspace");
+    let out = dir.path().join("rust-project.json");
+
+    let output = run(&[
+        "ide",
+        "rust-project",
+        "--manifest-path",
+        &project,
+        "--output",
+        &out.to_string_lossy(),
+    ]);
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out).expect("written file")).expect("valid JSON");
+    assert!(value["sysroot"].is_string());
+    let crates = value["crates"].as_array().expect("crates");
+    assert!(crates.len() >= 2, "crates: {crates:?}");
+    assert!(
+        crates
+            .iter()
+            .any(|entry| entry["is_workspace_member"] == true)
+    );
+    assert!(crates.iter().any(|entry| {
+        entry["deps"]
+            .as_array()
+            .is_some_and(|deps| !deps.is_empty())
+    }));
+}

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use openbuild_engine::{BuildPlan, Profile};
 use openbuild_manifest::Workspace;
-use openbuild_resolve::{Platform, resolve};
+use openbuild_resolve::{Platform, Resolution, resolve};
 use openbuild_toolchain::Toolchain;
 
 /// Usage text of the `build` subcommand.
@@ -106,6 +106,23 @@ pub fn run(args: &[String]) -> Result<(), String> {
     );
 
     Ok(())
+}
+
+/// Loads the workspace and resolves it without planning a build.
+pub fn load_session(
+    manifest_path: &std::path::Path,
+    target: Option<&str>,
+) -> Result<(Workspace, Resolution, Toolchain, Platform), String> {
+    let workspace = Workspace::load(manifest_path).map_err(|error| error.to_string())?;
+    let platform = match target {
+        Some(triple) => Platform::from_triple(triple),
+        None => Ok(Platform::host()),
+    }
+    .map_err(|error| error.to_string())?;
+    let toolchain = Toolchain::discover().map_err(|error| error.to_string())?;
+    let resolution = resolve(&workspace, &platform).map_err(|error| error.to_string())?;
+
+    Ok((workspace, resolution, toolchain, platform))
 }
 
 /// Loads the workspace, resolves it and plans the build.

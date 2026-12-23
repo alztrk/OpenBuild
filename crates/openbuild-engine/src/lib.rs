@@ -267,6 +267,17 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Loads every package in the session: workspace members plus registry,
+    /// Git and path dependencies.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a package source is missing or a manifest cannot
+    /// be loaded.
+    pub fn packages(&self) -> Result<BTreeMap<PackageKey, Package>, BuildError> {
+        load_packages(self.workspace, self.resolution)
+    }
+
     /// Plans the build of the session.
     ///
     /// # Errors

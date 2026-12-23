@@ -1,8 +1,10 @@
 //! IDE and editor integration for OpenBuild.
 //!
-//! Will generate `rust-project.json` for `rust-analyzer`, expose
-//! machine-readable metadata and drive flycheck integration. Depends on
-//! `openbuild-engine`.
+//! Generates `rust-project.json` for `rust-analyzer` and exposes
+//! Cargo-compatible machine-readable metadata. Depends on `openbuild-engine`.
+
+pub mod metadata;
+pub mod rust_project;
 
 use openbuild_engine::Session;
 

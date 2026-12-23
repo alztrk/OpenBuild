@@ -53,6 +53,7 @@ openbuild-pkg = { path = "crates/openbuild-pkg", version = "0.1.0" }
 openbuild-resolve = { path = "crates/openbuild-resolve", version = "0.1.0" }
 openbuild-toolchain = { path = "crates/openbuild-toolchain", version = "0.1.0" }
 openbuild-engine = { path = "crates/openbuild-engine", version = "0.1.0" }
+openbuild-ide = { path = "crates/openbuild-ide", version = "0.1.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

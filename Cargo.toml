@@ -24,10 +24,17 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # External shared dependencies.
 cfg-expr = { version = "0.20", features = ["targets"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+pubgrub = "0.3"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tame-index = "0.28"
+tar = "0.4"
 thiserror = "2"
 toml = "0.8"
+ureq = "3"
+tempfile = "3"
 
 # Internal crates. Edges follow the layered architecture documented in
 # ARCHITECTURE.md and must stay acyclic.

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use openbuild_manifest::Workspace;
+use openbuild_manifest::{DependencyKind, Workspace};
 use openbuild_resolve::{PackageKey, Platform, Resolution, resolve};
 
 /// Usage text of the `tree` subcommand.
@@ -17,7 +17,8 @@ Options:
   --locked                Require a lockfile (openbuild.lock or Cargo.lock)
   -d, --duplicates        Show packages that appear with multiple versions
   -i, --invert            Show reverse dependency trees
-  -e, --edges <KINDS>     Comma-separated edge kinds to display (features)
+  -e, --edges <KINDS>     Comma-separated edge kinds to display
+                          (normal, build, dev, features, all)
   -h, --help              Print this help";
 
 /// Options accepted by `openbuild tree`.
@@ -34,6 +35,8 @@ pub struct TreeOptions {
     pub invert: bool,
     /// Annotate packages with their enabled features.
     pub show_features: bool,
+    /// Edge kinds to display; `None` shows every kind.
+    pub edge_kinds: Option<BTreeSet<DependencyKind>>,
     /// Require a lockfile to exist.
     pub locked: bool,
 }
@@ -46,6 +49,7 @@ impl Default for TreeOptions {
             duplicates: false,
             invert: false,
             show_features: false,
+            edge_kinds: None,
             locked: false,
         }
     }
@@ -104,9 +108,18 @@ fn parse_args(args: &[String]) -> Result<TreeOptions, String> {
                 for kind in value.split(',') {
                     match kind.trim() {
                         "features" => options.show_features = true,
+                        "normal" => select_kind(&mut options, DependencyKind::Normal),
+                        "build" => select_kind(&mut options, DependencyKind::Build),
+                        "dev" => select_kind(&mut options, DependencyKind::Dev),
+                        "all" => {
+                            select_kind(&mut options, DependencyKind::Normal);
+                            select_kind(&mut options, DependencyKind::Build);
+                            select_kind(&mut options, DependencyKind::Dev);
+                        }
                         other => {
                             return Err(format!(
-                                "unsupported edge kind `{other}` (only `features` is supported)"
+                                "unsupported edge kind `{other}` \
+                                 (expected normal, build, dev, features or all)"
                             ));
                         }
                     }
@@ -117,6 +130,14 @@ fn parse_args(args: &[String]) -> Result<TreeOptions, String> {
     }
 
     Ok(options)
+}
+
+/// Restricts displayed edges to `kind` (first restriction fills the set).
+fn select_kind(options: &mut TreeOptions, kind: DependencyKind) {
+    options
+        .edge_kinds
+        .get_or_insert_with(BTreeSet::new)
+        .insert(kind);
 }
 
 fn next_value<'a>(
@@ -133,6 +154,7 @@ fn render(resolution: &Resolution, options: &TreeOptions) -> String {
         resolution,
         reverse: options.invert.then(|| resolution.reverse_dependencies()),
         show_features: options.show_features,
+        edge_kinds: options.edge_kinds.clone(),
         output: String::new(),
         seen: BTreeSet::new(),
     };
@@ -173,6 +195,7 @@ struct Renderer<'a> {
     resolution: &'a Resolution,
     reverse: Option<BTreeMap<PackageKey, BTreeSet<PackageKey>>>,
     show_features: bool,
+    edge_kinds: Option<BTreeSet<DependencyKind>>,
     output: String,
     seen: BTreeSet<PackageKey>,
 }
@@ -188,13 +211,26 @@ impl Renderer<'_> {
         let dependencies: Vec<PackageKey> = match &self.reverse {
             Some(reverse) => reverse
                 .get(key)
-                .map(|dependents| dependents.iter().cloned().collect())
+                .map(|dependents| {
+                    dependents
+                        .iter()
+                        .filter(|dependent| self.edge_visible(dependent, key))
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default(),
             None => self
                 .resolution
                 .packages
                 .get(key)
-                .map(|package| package.dependencies.iter().cloned().collect())
+                .map(|package| {
+                    package
+                        .dependencies
+                        .iter()
+                        .filter(|dependency| self.edge_visible(key, dependency))
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default(),
         };
 
@@ -210,6 +246,25 @@ impl Renderer<'_> {
                 self.children(dependency, &child_prefix);
             }
         }
+    }
+
+    /// Whether an edge is shown under the `-e` filter.
+    ///
+    /// Edges without recorded kind information (reconstructed from a
+    /// lockfile) count as normal dependencies.
+    fn edge_visible(&self, from: &PackageKey, to: &PackageKey) -> bool {
+        let Some(filter) = &self.edge_kinds else {
+            return true;
+        };
+
+        self.resolution
+            .packages
+            .get(from)
+            .and_then(|package| package.dependency_kinds.get(to))
+            .map_or_else(
+                || filter.contains(&DependencyKind::Normal),
+                |kinds| kinds.iter().any(|kind| filter.contains(kind)),
+            )
     }
 
     fn line(&mut self, prefix: &str, key: &PackageKey, repeated: bool) {
@@ -264,11 +319,13 @@ mod tests {
             packages.entry((*from).clone()).or_default();
             for dependency in *to {
                 packages.entry(dependency.clone()).or_default();
-                packages
-                    .get_mut(*from)
-                    .expect("from exists")
-                    .dependencies
-                    .insert(dependency.clone());
+                let package = packages.get_mut(*from).expect("from exists");
+                package.dependencies.insert(dependency.clone());
+                package
+                    .dependency_kinds
+                    .entry(dependency.clone())
+                    .or_default()
+                    .insert(openbuild_manifest::DependencyKind::Normal);
             }
         }
 
@@ -345,6 +402,39 @@ mod tests {
         assert_eq!(
             render(&resolution, &options(false, true)),
             "app v0.1.0 (features: default)\n"
+        );
+    }
+
+    #[test]
+    fn filters_edges_by_kind() {
+        use openbuild_manifest::DependencyKind;
+
+        let app = key("app", "0.1.0");
+        let core = key("core", "0.1.0");
+        let tool = key("tool", "0.1.0");
+        let mut resolution = graph(from_ref(&app), &[(&app, from_ref(&core))]);
+
+        {
+            let package = resolution.packages.get_mut(&app).expect("app exists");
+            package.dependencies.insert(tool.clone());
+            package
+                .dependency_kinds
+                .insert(tool.clone(), BTreeSet::from([DependencyKind::Build]));
+        }
+        resolution.packages.entry(tool).or_default();
+
+        let mut build_only = options(false, false);
+        build_only.edge_kinds = Some(BTreeSet::from([DependencyKind::Build]));
+        assert_eq!(
+            render(&resolution, &build_only),
+            "app v0.1.0\n└── tool v0.1.0\n"
+        );
+
+        let mut normal_only = options(false, false);
+        normal_only.edge_kinds = Some(BTreeSet::from([DependencyKind::Normal]));
+        assert_eq!(
+            render(&resolution, &normal_only),
+            "app v0.1.0\n└── core v0.1.0\n"
         );
     }
 

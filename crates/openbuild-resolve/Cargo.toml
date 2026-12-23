@@ -12,5 +12,7 @@ workspace = true
 [dependencies]
 cfg-expr.workspace = true
 openbuild-manifest.workspace = true
+openbuild-pkg.workspace = true
+pubgrub.workspace = true
 semver.workspace = true
 thiserror.workspace = true

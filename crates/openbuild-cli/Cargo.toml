@@ -15,7 +15,9 @@ workspace = true
 
 [dependencies]
 openbuild-manifest.workspace = true
+openbuild-pkg.workspace = true
 openbuild-resolve.workspace = true
 
 [dev-dependencies]
 semver.workspace = true
+tempfile.workspace = true

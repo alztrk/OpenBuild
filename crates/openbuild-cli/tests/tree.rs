@@ -157,7 +157,7 @@ fn tree_locked_requires_a_lockfile() {
 #[test]
 fn tree_rejects_unknown_edge_kinds() {
     let path = manifest_arg("minimal-bin");
-    let output = run_tree(&["--manifest-path", &path, "-e", "normal"]);
+    let output = run_tree(&["--manifest-path", &path, "-e", "optional"]);
 
     assert!(!output.status.success());
     assert!(stderr(&output).contains("unsupported edge kind"));

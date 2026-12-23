@@ -29,6 +29,16 @@ pub(crate) struct NodeKey {
     pub(crate) context: BuildContext,
 }
 
+/// An activated dependency edge, with the kind of the declaration that
+/// activated it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Edge {
+    /// Package instance that was activated.
+    pub(crate) node: NodeKey,
+    /// Kind of the dependency declaration.
+    pub(crate) kind: DependencyKind,
+}
+
 /// Mutable feature state of one package instance.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct NodeState {
@@ -41,7 +51,7 @@ pub(crate) struct NodeState {
     /// Package instance each activated dependency resolved to.
     pub(crate) dependency_nodes: BTreeMap<String, NodeKey>,
     /// All activated dependency instances (an edge per declaration).
-    pub(crate) edges: BTreeSet<NodeKey>,
+    pub(crate) edges: BTreeSet<Edge>,
     /// Whether the mandatory dependencies of the package were activated.
     always_expanded: bool,
 }
@@ -352,7 +362,10 @@ impl FeatureResolver<'_> {
             state
                 .dependency_nodes
                 .insert(dependency.name.clone(), dependency_node.clone());
-            state.edges.insert(dependency_node.clone());
+            state.edges.insert(Edge {
+                node: dependency_node.clone(),
+                kind: dependency.kind,
+            });
         }
 
         self.queue.push_back(Request::Activate {

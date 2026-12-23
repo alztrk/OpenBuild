@@ -1,39 +1,31 @@
 //! Package sources for OpenBuild: registries, Git and path packages.
 //!
-//! This crate will host the crates.io sparse index client, parallel `.crate`
-//! downloads, `gix`-based Git sources and vendoring. It depends only on
-//! `openbuild-manifest`.
+//! This crate implements the sparse registry index client, the immutable
+//! content-addressed source pool, parallel `.crate` downloads and a Git
+//! provider interface. It depends only on `openbuild-manifest` and never
+//! consults the Cargo home.
 
-use openbuild_manifest::Package;
+mod config;
+mod download;
+mod error;
+mod git;
+mod hash;
+mod http;
+mod id;
+mod index;
+mod pool;
 
-/// Stable identifier of a package within a build graph.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PackageId {
-    /// Package name.
-    pub name: String,
-}
-
-impl PackageId {
-    /// Derives the package identifier from a manifest.
-    #[must_use]
-    pub fn from_manifest(manifest: &Package) -> Self {
-        Self {
-            name: manifest.name.clone(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use openbuild_manifest::Package;
-    use semver::Version;
-
-    use super::PackageId;
-
-    #[test]
-    fn derives_id_from_manifest() {
-        let manifest = Package::new("demo", Version::new(0, 1, 0));
-
-        assert_eq!(PackageId::from_manifest(&manifest).name, "demo");
-    }
-}
+pub use config::{
+    DEFAULT_DOWNLOAD_URL, DEFAULT_INDEX_URL, DOWNLOAD_URL_ENV, HOME_ENV, INDEX_URL_ENV, PkgConfig,
+    default_home,
+};
+pub use download::{CrateDownload, DownloadReport, crate_url, ensure_crates};
+pub use error::PkgError;
+pub use git::{GitCheckout, GitProvider, GitReference, GitSpec, UnsupportedGit};
+pub use hash::sha256_hex;
+pub use http::{HttpRequest, HttpResponse, HttpTransport, UreqTransport};
+pub use id::PackageId;
+pub use index::{
+    IndexDependency, IndexVersion, MemoryIndex, PackageIndex, SparseIndex, parse_partial_version,
+};
+pub use pool::SourcePool;

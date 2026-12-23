@@ -1,5 +1,6 @@
 //! The `openbuild` command-line interface.
 
+mod fetch;
 mod tree;
 
 use std::process::ExitCode;
@@ -11,7 +12,8 @@ Reproducible builds, from manifest to artifact.
 Usage: openbuild [COMMAND] [OPTIONS]
 
 Commands:
-  tree  Display the dependency tree
+  tree   Display the dependency tree
+  fetch  Resolve and download dependencies
 
 Options:
   -h, --help     Print help
@@ -29,18 +31,24 @@ fn main() -> ExitCode {
             println!("openbuild {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("tree") => match tree::run(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("error: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        Some("tree") => finish(tree::run(&args[1..])),
+        Some("fetch") => finish(fetch::run(&args[1..])),
         Some(other) => {
             eprintln!("error: unrecognized command `{other}`");
             eprintln!();
             print_help();
             ExitCode::from(2)
+        }
+    }
+}
+
+/// Converts a subcommand result into the process exit code.
+fn finish(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
         }
     }
 }

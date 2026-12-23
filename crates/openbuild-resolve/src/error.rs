@@ -75,4 +75,13 @@ pub enum ResolveError {
         /// Second package root.
         second: PathBuf,
     },
+    /// A package source failed while resolving.
+    #[error(transparent)]
+    Package(#[from] openbuild_pkg::PkgError),
+    /// No set of versions satisfies the requirements.
+    #[error("version solving failed:\n{report}")]
+    Unsatisfiable {
+        /// PubGrub's human-readable conflict explanation.
+        report: String,
+    },
 }

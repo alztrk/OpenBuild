@@ -491,9 +491,13 @@ fn collect_targets(
     };
 
     for discovered in discovery::discover_targets(root, package_name, auto) {
-        let duplicate = targets
-            .iter()
-            .any(|target| target.kind == discovered.kind && target.name == discovered.name);
+        // An explicit `[lib]` (plain or proc-macro) replaces the discovered
+        // library target.
+        let duplicate = targets.iter().any(|target| {
+            target.name == discovered.name
+                && (target.kind == discovered.kind
+                    || (target.kind == TargetKind::ProcMacro && discovered.kind == TargetKind::Lib))
+        });
 
         if !duplicate {
             targets.push(discovered);
@@ -563,10 +567,21 @@ fn parse_explicit_targets(
             .get("path")
             .and_then(Value::as_str)
             .unwrap_or("src/lib.rs");
+        let kind = match lib.get("proc-macro") {
+            Some(Value::Boolean(true)) => TargetKind::ProcMacro,
+            Some(Value::Boolean(false)) | None => TargetKind::Lib,
+            Some(_) => {
+                return Err(invalid_field(
+                    manifest_path,
+                    "lib.proc-macro",
+                    "expected a boolean",
+                ));
+            }
+        };
 
         targets.push(Target {
             name,
-            kind: TargetKind::Lib,
+            kind,
             src_path: PathBuf::from(src_path),
         });
     }
@@ -1281,6 +1296,31 @@ exclude = ["crates/skip"]
 
         assert_eq!(workspace.packages.len(), 1);
         assert_eq!(workspace.packages[0].name, "included");
+    }
+
+    #[test]
+    fn detects_proc_macro_targets() {
+        let dir = TempDir::new("proc-macro");
+        dir.write(
+            "Cargo.toml",
+            "[package]
+name = \"macros\"
+version = \"0.1.0\"
+
+[lib]
+proc-macro = true
+",
+        );
+        dir.write("src/lib.rs", "");
+
+        let workspace = Workspace::load(dir.path()).expect("loads");
+        let kinds: Vec<TargetKind> = workspace.packages[0]
+            .targets
+            .iter()
+            .map(|target| target.kind)
+            .collect();
+
+        assert_eq!(kinds, [TargetKind::ProcMacro]);
     }
 
     #[test]

@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 openbuild-buildscript.workspace = true
 openbuild-manifest.workspace = true
+openbuild-pkg.workspace = true
 openbuild-resolve.workspace = true
 openbuild-toolchain.workspace = true
 thiserror.workspace = true

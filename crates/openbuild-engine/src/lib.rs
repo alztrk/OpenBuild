@@ -1,11 +1,12 @@
 //! Build engine for OpenBuild.
 //!
 //! The engine owns the unit graph and orchestrates every lower layer: it
-//! builds a [`BuildPlan`] from the workspace and its resolution, then drives
-//! `rustc` for each unit in dependency order and links the final executables.
-//! It depends on every crate below it and must never be depended on by them.
+//! loads package sources (local directories and the content-addressed pool),
+//! builds a [`BuildPlan`], then drives `rustc` for each unit in dependency
+//! order, runs `build.rs` scripts and links the final executables. It depends
+//! on every crate below it and must never be depended on by them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,7 +14,8 @@ use openbuild_buildscript::{BuildScriptOutput, parse_output};
 use openbuild_manifest::{
     DependencyKind, DependencySource, Edition, Package, TargetKind, Workspace,
 };
-use openbuild_resolve::{PackageKey, Resolution, ResolveError, workspace_packages};
+use openbuild_pkg::{PkgConfig, SourcePool};
+use openbuild_resolve::{PackageKey, Platform, Resolution, ResolveError, workspace_packages};
 use openbuild_toolchain::{Toolchain, ToolchainError};
 use thiserror::Error;
 
@@ -32,12 +34,29 @@ pub enum BuildError {
     /// Discovering the toolchain failed.
     #[error(transparent)]
     Toolchain(#[from] ToolchainError),
+    /// A package source failed.
+    #[error(transparent)]
+    Package(#[from] openbuild_pkg::PkgError),
     /// A package in the resolution has no local sources.
     #[error(
-        "package `{package}` comes from a registry or Git source; only path and workspace packages can be built in this phase"
+        "package `{package}` cannot be built: Git packages are not supported by the build engine yet"
     )]
     UnsupportedSource {
         /// Package that cannot be built.
+        package: String,
+    },
+    /// A locked package's sources are not in the local pool.
+    #[error("`{package}` is not available in `{pool}`; run `openbuild fetch` first")]
+    MissingSource {
+        /// Package that is missing.
+        package: String,
+        /// Pool that was searched.
+        pool: PathBuf,
+    },
+    /// A lockfile entry has no checksum.
+    #[error("`{package}` has no checksum in the lockfile; regenerate it with `openbuild fetch`")]
+    MissingChecksum {
+        /// Package that is missing a checksum.
         package: String,
     },
     /// A dependency declaration has no matching resolved package.
@@ -79,6 +98,12 @@ pub enum BuildError {
         crate_name: String,
         /// Compiler diagnostics.
         stderr: String,
+    },
+    /// `rustc` succeeded but no library artifact was produced.
+    #[error("`rustc` produced no library artifact for `{crate_name}`")]
+    MissingArtifact {
+        /// Crate that was compiled.
+        crate_name: String,
     },
     /// A build script exited unsuccessfully.
     #[error("build script of `{package}` failed:\n{stderr}")]
@@ -132,6 +157,8 @@ impl Profile {
 pub enum CrateType {
     /// A Rust library, linked by dependents.
     Lib,
+    /// A procedural-macro library, loaded by the compiler.
+    ProcMacro,
     /// An executable binary.
     Bin,
     /// A compiled `build.rs` that runs before its package.
@@ -162,10 +189,14 @@ pub struct Unit {
     pub src_path: PathBuf,
     /// Directory of the package manifest.
     pub package_root: PathBuf,
+    /// Features enabled for the package, passed as `--cfg feature="..."`.
+    pub features: BTreeSet<String>,
     /// Libraries this unit links against.
     pub dependencies: Vec<UnitDependency>,
-    /// Artifact produced by the unit.
-    pub output: PathBuf,
+    /// Final artifact, when it is known in advance (binaries and build
+    /// scripts). Library artifacts are discovered after compilation because
+    /// `rustc` names them with a content hash.
+    pub output: Option<PathBuf>,
 }
 
 /// Outcome of a build.
@@ -184,6 +215,8 @@ pub struct Session<'a> {
     pub resolution: &'a Resolution,
     /// Discovered toolchain.
     pub toolchain: &'a Toolchain,
+    /// Platform being targeted.
+    pub platform: &'a Platform,
 }
 
 impl<'a> Session<'a> {
@@ -193,11 +226,13 @@ impl<'a> Session<'a> {
         workspace: &'a Workspace,
         resolution: &'a Resolution,
         toolchain: &'a Toolchain,
+        platform: &'a Platform,
     ) -> Self {
         Self {
             workspace,
             resolution,
             toolchain,
+            platform,
         }
     }
 
@@ -211,7 +246,13 @@ impl<'a> Session<'a> {
         profile: Profile,
         target_dir: impl Into<PathBuf>,
     ) -> Result<BuildPlan, BuildError> {
-        BuildPlan::new(self.workspace, self.resolution, profile, target_dir)
+        BuildPlan::new(
+            self.workspace,
+            self.resolution,
+            profile,
+            target_dir,
+            self.platform,
+        )
     }
 }
 
@@ -219,35 +260,32 @@ impl<'a> Session<'a> {
 #[derive(Debug, Clone)]
 pub struct BuildPlan {
     units: Vec<Unit>,
-    libraries: BTreeMap<PackageKey, PathBuf>,
     profile: Profile,
     target_dir: PathBuf,
 }
 
 impl BuildPlan {
-    /// Plans the build of every local package in `resolution`.
+    /// Plans the build of every package in `resolution`.
     ///
     /// Units are ordered so that each one only depends on earlier units.
     ///
     /// # Errors
     ///
-    /// Returns an error when the resolution contains packages without local
-    /// sources, a path dependency cannot be loaded, or the local graph has a
-    /// cycle.
+    /// Returns an error when the resolution contains unresolved or Git
+    /// packages, a source is missing from the pool, a manifest cannot be
+    /// loaded, or the package graph has a cycle.
     #[allow(clippy::too_many_lines)] // one linear pass over the unit graph, kept together for readability
     pub fn new(
         workspace: &Workspace,
         resolution: &Resolution,
         profile: Profile,
         target_dir: impl Into<PathBuf>,
+        platform: &Platform,
     ) -> Result<Self, BuildError> {
-        let packages: BTreeMap<PackageKey, Package> = workspace_packages(workspace)?
-            .into_iter()
-            .map(|package| (PackageKey::local(&package), package))
-            .collect();
+        let packages = load_packages(workspace, resolution)?;
 
         for key in resolution.packages.keys() {
-            if key.source.is_some() || key.version.is_none() || !packages.contains_key(key) {
+            if key.version.is_none() || !packages.contains_key(key) {
                 return Err(BuildError::UnsupportedSource {
                     package: key.to_string(),
                 });
@@ -256,14 +294,21 @@ impl BuildPlan {
 
         let target_dir = target_dir.into();
         let order = topological_order(&packages, resolution)?;
-        let deps_dir = target_dir.join(profile.directory()).join("deps");
-        let mut libraries = BTreeMap::new();
-        let mut units = Vec::new();
-
+        let features = feature_sets(&packages, resolution);
         let bin_dir = target_dir.join(profile.directory());
+        let mut units = Vec::new();
 
         for key in &order {
             let package = &packages[key];
+            let enabled = if key.source.is_none() {
+                resolution
+                    .packages
+                    .get(key)
+                    .map(|resolved| resolved.features.clone())
+                    .unwrap_or_default()
+            } else {
+                features.get(key).cloned().unwrap_or_default()
+            };
 
             if let Some(script) = package
                 .targets
@@ -274,8 +319,9 @@ impl BuildPlan {
                     package,
                     key,
                     resolution,
-                    &libraries,
+                    &packages,
                     &[DependencyKind::Build],
+                    platform,
                 )?;
                 let output = target_dir
                     .join(profile.directory())
@@ -290,37 +336,43 @@ impl BuildPlan {
                     edition: package.edition,
                     src_path: package.root.join(&script.src_path),
                     package_root: package.root.clone(),
+                    features: enabled.clone(),
                     dependencies,
-                    output,
+                    output: Some(output),
                 });
             }
 
             if let Some(lib) = package
                 .targets
                 .iter()
-                .find(|target| target.kind == TargetKind::Lib)
+                .find(|target| matches!(target.kind, TargetKind::Lib | TargetKind::ProcMacro))
             {
                 let crate_name = lib.name.replace('-', "_");
-                let output = deps_dir.join(format!("lib{crate_name}-{}.rlib", version_stamp(key)));
+                let crate_type = if lib.kind == TargetKind::ProcMacro {
+                    CrateType::ProcMacro
+                } else {
+                    CrateType::Lib
+                };
                 let dependencies = unit_dependencies(
                     package,
                     key,
                     resolution,
-                    &libraries,
+                    &packages,
                     &[DependencyKind::Normal],
+                    platform,
                 )?;
 
                 units.push(Unit {
                     package: key.clone(),
-                    crate_name: crate_name.clone(),
-                    crate_type: CrateType::Lib,
+                    crate_name,
+                    crate_type,
                     edition: package.edition,
                     src_path: package.root.join(&lib.src_path),
                     package_root: package.root.clone(),
+                    features: enabled.clone(),
                     dependencies,
-                    output: output.clone(),
+                    output: None,
                 });
-                libraries.insert(key.clone(), output);
             }
 
             for bin in package
@@ -333,14 +385,15 @@ impl BuildPlan {
                     package,
                     key,
                     resolution,
-                    &libraries,
+                    &packages,
                     &[DependencyKind::Normal],
+                    platform,
                 )?;
 
                 if let Some(lib) = package
                     .targets
                     .iter()
-                    .find(|target| target.kind == TargetKind::Lib)
+                    .find(|target| matches!(target.kind, TargetKind::Lib | TargetKind::ProcMacro))
                 {
                     dependencies.push(UnitDependency {
                         extern_name: lib.name.replace('-', "_"),
@@ -352,20 +405,20 @@ impl BuildPlan {
 
                 units.push(Unit {
                     package: key.clone(),
-                    crate_name: crate_name.clone(),
+                    crate_name,
                     crate_type: CrateType::Bin,
                     edition: package.edition,
                     src_path: package.root.join(&bin.src_path),
                     package_root: package.root.clone(),
+                    features: enabled.clone(),
                     dependencies,
-                    output: bin_dir.join(format!("{}{}", bin.name, EXE_SUFFIX)),
+                    output: Some(bin_dir.join(format!("{}{}", bin.name, EXE_SUFFIX))),
                 });
             }
         }
 
         Ok(Self {
             units,
-            libraries,
             profile,
             target_dir,
         })
@@ -389,7 +442,7 @@ impl BuildPlan {
         self.units
             .iter()
             .filter(|unit| unit.crate_type == CrateType::Bin)
-            .map(|unit| unit.output.clone())
+            .filter_map(|unit| unit.output.clone())
             .collect()
     }
 
@@ -406,19 +459,29 @@ impl BuildPlan {
         })?;
 
         let mut script_outputs: BTreeMap<PackageKey, BuildScriptOutput> = BTreeMap::new();
+        let mut libraries: BTreeMap<PackageKey, PathBuf> = BTreeMap::new();
 
         for unit in &self.units {
-            if unit.crate_type == CrateType::BuildScript {
-                self.compile(unit, toolchain, &deps_dir, None)?;
+            let artifact = if unit.crate_type == CrateType::BuildScript {
+                self.compile(unit, toolchain, &deps_dir, &libraries, None, None)?;
                 let output = self.run_build_script(unit, toolchain)?;
                 script_outputs.insert(unit.package.clone(), output);
+                None
             } else {
+                let has_script = script_outputs.contains_key(&unit.package);
+                let out_dir = has_script.then(|| self.build_out_dir(&unit.package));
                 self.compile(
                     unit,
                     toolchain,
                     &deps_dir,
+                    &libraries,
                     script_outputs.get(&unit.package),
-                )?;
+                    out_dir.as_deref(),
+                )?
+            };
+
+            if let Some(artifact) = artifact {
+                libraries.insert(unit.package.clone(), artifact);
             }
         }
 
@@ -452,19 +515,38 @@ impl BuildPlan {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // one rustc invocation, kept together for readability
     fn compile(
         &self,
         unit: &Unit,
         toolchain: &Toolchain,
         deps_dir: &Path,
+        libraries: &BTreeMap<PackageKey, PathBuf>,
         script: Option<&BuildScriptOutput>,
-    ) -> Result<(), BuildError> {
-        if let Some(parent) = unit.output.parent() {
+        out_dir: Option<&Path>,
+    ) -> Result<Option<PathBuf>, BuildError> {
+        if let Some(parent) = unit.output.as_deref().and_then(Path::parent) {
             std::fs::create_dir_all(parent).map_err(|source| BuildError::Io {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
+
+        let is_library = matches!(unit.crate_type, CrateType::Lib | CrateType::ProcMacro);
+        let staging = if is_library {
+            let staging = self.staging_dir(unit);
+            if staging.exists() {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+            std::fs::create_dir_all(&staging).map_err(|source| BuildError::Io {
+                path: staging.clone(),
+                source,
+            })?;
+
+            Some(staging)
+        } else {
+            None
+        };
 
         let mut command = Command::new(toolchain.rustc());
         command
@@ -476,14 +558,34 @@ impl BuildPlan {
             .arg("--crate-type")
             .arg(match unit.crate_type {
                 CrateType::Lib => "lib",
+                CrateType::ProcMacro => "proc-macro",
                 CrateType::Bin | CrateType::BuildScript => "bin",
             })
             .arg("-C")
             .arg(format!("metadata={}", version_stamp(&unit.package)))
             .arg("-L")
             .arg(format!("dependency={}", deps_dir.display()))
-            .arg("-o")
-            .arg(&unit.output);
+            .env("CARGO_MANIFEST_DIR", &unit.package_root)
+            .env("CARGO_PKG_NAME", &unit.package.name)
+            .env("CARGO_PKG_VERSION", package_version(&unit.package))
+            .env("CARGO_PKG_VERSION_MAJOR", version_part(&unit.package, 0))
+            .env("CARGO_PKG_VERSION_MINOR", version_part(&unit.package, 1))
+            .env("CARGO_PKG_VERSION_PATCH", version_part(&unit.package, 2));
+
+        if let Some(staging) = &staging {
+            // Let rustc name the artifact with its content hash; it is moved
+            // into `deps_dir` afterwards so transitive dependencies can be
+            // found by hash.
+            command.arg("--out-dir").arg(staging);
+        } else if let Some(output) = &unit.output {
+            command.arg("-o").arg(output);
+        }
+
+        if unit.crate_type == CrateType::ProcMacro {
+            // rustc does not implicitly link `proc_macro` into proc-macro
+            // crates; Cargo passes it explicitly and so do we.
+            command.arg("--extern").arg("proc_macro");
+        }
 
         match self.profile {
             Profile::Debug => {
@@ -494,8 +596,14 @@ impl BuildPlan {
             }
         }
 
+        for feature in &unit.features {
+            command
+                .arg("--cfg")
+                .arg(format!("feature={}", quote_cfg(feature)));
+        }
+
         for dependency in &unit.dependencies {
-            let Some(path) = self.libraries.get(&dependency.package) else {
+            let Some(path) = libraries.get(&dependency.package) else {
                 return Err(BuildError::UnresolvedDependency {
                     package: unit.package.to_string(),
                     dependency: dependency.extern_name.clone(),
@@ -505,6 +613,10 @@ impl BuildPlan {
             command
                 .arg("--extern")
                 .arg(format!("{}={}", dependency.extern_name, path.display()));
+        }
+
+        if let Some(out_dir) = out_dir {
+            command.env("OUT_DIR", out_dir);
         }
 
         if let Some(script) = script {
@@ -537,7 +649,71 @@ impl BuildPlan {
             });
         }
 
-        Ok(())
+        let Some(staging) = staging else {
+            return Ok(None);
+        };
+
+        let mut produced: Vec<PathBuf> = std::fs::read_dir(&staging)
+            .map_err(|source| BuildError::Io {
+                path: staging.clone(),
+                source,
+            })?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| is_library_artifact(path))
+            .collect();
+        produced.sort();
+
+        let Some(artifact) = produced.first() else {
+            let _ = std::fs::remove_dir_all(&staging);
+
+            return Err(BuildError::MissingArtifact {
+                crate_name: unit.crate_name.clone(),
+            });
+        };
+
+        let file_name = artifact
+            .file_name()
+            .ok_or_else(|| BuildError::MissingArtifact {
+                crate_name: unit.crate_name.clone(),
+            })?;
+        let destination = deps_dir.join(file_name);
+
+        if destination.exists() {
+            std::fs::remove_file(&destination).map_err(|source| BuildError::Io {
+                path: destination.clone(),
+                source,
+            })?;
+        }
+
+        std::fs::rename(artifact, &destination).map_err(|source| BuildError::Io {
+            path: destination.clone(),
+            source,
+        })?;
+        let _ = std::fs::remove_dir_all(&staging);
+
+        Ok(Some(destination))
+    }
+
+    /// Directory rustc writes a library into before it is moved to `deps`.
+    fn staging_dir(&self, unit: &Unit) -> PathBuf {
+        self.target_dir
+            .join(self.profile.directory())
+            .join("staging")
+            .join(format!(
+                "{}-{}",
+                unit.crate_name,
+                version_stamp(&unit.package)
+            ))
+    }
+
+    /// Directory `OUT_DIR` points to for packages with a build script.
+    fn build_out_dir(&self, key: &PackageKey) -> PathBuf {
+        self.target_dir
+            .join(self.profile.directory())
+            .join("build")
+            .join(format!("{}-{}", key.name, version_stamp(key)))
+            .join("out")
     }
 
     /// Runs a compiled build script and parses its directives.
@@ -546,8 +722,13 @@ impl BuildPlan {
         unit: &Unit,
         toolchain: &Toolchain,
     ) -> Result<BuildScriptOutput, BuildError> {
-        let out_dir = unit
+        let executable = unit
             .output
+            .as_deref()
+            .ok_or_else(|| BuildError::MissingArtifact {
+                crate_name: unit.crate_name.clone(),
+            })?;
+        let out_dir = executable
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("out");
@@ -570,7 +751,7 @@ impl BuildPlan {
         let profile = self.profile.directory();
         let release = self.profile == Profile::Release;
 
-        let mut command = Command::new(&unit.output);
+        let mut command = Command::new(executable);
         command
             .current_dir(manifest_dir)
             .env("OUT_DIR", &out_dir)
@@ -599,7 +780,7 @@ impl BuildPlan {
         }
 
         let output = command.output().map_err(|source| BuildError::Execute {
-            path: unit.output.clone(),
+            path: executable.to_path_buf(),
             source,
         })?;
 
@@ -617,6 +798,199 @@ impl BuildPlan {
 
         Ok(parse_output(&String::from_utf8_lossy(&output.stdout)))
     }
+}
+
+/// Loads packages for every entry of the resolution.
+///
+/// Local packages come from the filesystem; registry packages come from the
+/// content-addressed source pool populated by `openbuild fetch`.
+fn load_packages(
+    workspace: &Workspace,
+    resolution: &Resolution,
+) -> Result<BTreeMap<PackageKey, Package>, BuildError> {
+    let mut packages: BTreeMap<PackageKey, Package> = workspace_packages(workspace)?
+        .into_iter()
+        .map(|package| (PackageKey::local(&package), package))
+        .collect();
+
+    let registry_keys: Vec<&PackageKey> = resolution
+        .packages
+        .keys()
+        .filter(|key| key.source.is_some())
+        .collect();
+
+    if registry_keys.is_empty() {
+        return Ok(packages);
+    }
+
+    for key in &registry_keys {
+        if key
+            .source
+            .as_deref()
+            .is_some_and(|source| source.starts_with("git+"))
+        {
+            return Err(BuildError::UnsupportedSource {
+                package: key.to_string(),
+            });
+        }
+    }
+
+    let config = PkgConfig::from_env();
+    let pool = SourcePool::new(config.source_pool())?;
+    let lockfile = workspace
+        .load_lockfile()?
+        .ok_or_else(|| BuildError::MissingSource {
+            package: registry_keys
+                .first()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            pool: config.source_pool(),
+        })?;
+
+    for key in registry_keys {
+        let Some(version) = &key.version else {
+            return Err(BuildError::UnsupportedSource {
+                package: key.to_string(),
+            });
+        };
+
+        let locked = lockfile.package(&key.name, Some(version)).ok_or_else(|| {
+            BuildError::MissingSource {
+                package: key.to_string(),
+                pool: config.source_pool(),
+            }
+        })?;
+        let checksum = locked
+            .checksum
+            .as_deref()
+            .ok_or_else(|| BuildError::MissingChecksum {
+                package: key.to_string(),
+            })?;
+        let directory = pool
+            .lookup(checksum)
+            .ok_or_else(|| BuildError::MissingSource {
+                package: key.to_string(),
+                pool: config.source_pool(),
+            })?;
+        let package = openbuild_manifest::load_package(&directory)?;
+
+        packages.insert(key.clone(), package);
+    }
+
+    Ok(packages)
+}
+
+/// Feature names enabled for every package, following the manifest feature
+/// tables and dependency declarations.
+///
+/// This fills the gap left by the version resolver: registry packages have no
+/// per-package feature set in the resolution yet, so the engine unifies them
+/// here before passing `--cfg feature="..."` to `rustc`.
+fn feature_sets(
+    packages: &BTreeMap<PackageKey, Package>,
+    resolution: &Resolution,
+) -> BTreeMap<PackageKey, BTreeSet<String>> {
+    let mut enabled: BTreeMap<PackageKey, BTreeSet<String>> = BTreeMap::new();
+    let mut queue: VecDeque<(PackageKey, String)> = VecDeque::new();
+
+    // Default features are enabled for every package. A declaration-level
+    // `default-features = false` is not modeled yet.
+    for key in packages.keys() {
+        queue.push_back((key.clone(), "default".to_owned()));
+    }
+
+    // Features requested by dependency declarations.
+    for (key, resolved) in &resolution.packages {
+        let Some(package) = packages.get(key) else {
+            continue;
+        };
+
+        for declaration in &package.dependencies {
+            if declaration.features.is_empty() {
+                continue;
+            }
+
+            let Some(dependency) = resolved
+                .dependencies
+                .iter()
+                .find(|candidate| candidate.name == declaration.package_name())
+            else {
+                continue;
+            };
+
+            for feature in &declaration.features {
+                queue.push_back((dependency.clone(), feature.clone()));
+            }
+        }
+    }
+
+    while let Some((package_key, feature)) = queue.pop_front() {
+        if !enabled
+            .entry(package_key.clone())
+            .or_default()
+            .insert(feature.clone())
+        {
+            continue;
+        }
+
+        let Some(package) = packages.get(&package_key) else {
+            continue;
+        };
+        let Some(entries) = package.features.get(&feature) else {
+            continue;
+        };
+
+        for entry in entries {
+            if entry.starts_with("dep:") {
+                // `dep:x` links the optional dependency without creating the
+                // implicit `x` feature, so no cfg is enabled for it.
+            } else if let Some((dependency, requested)) = entry.split_once('/') {
+                let (dependency, weak) = dependency
+                    .strip_suffix('?')
+                    .map_or((dependency, false), |name| (name, true));
+
+                let resolved = resolution.packages.get(&package_key).and_then(|resolved| {
+                    resolved
+                        .dependencies
+                        .iter()
+                        .find(|candidate| candidate.name == dependency)
+                        .cloned()
+                });
+
+                let Some(resolved) = resolved else {
+                    continue;
+                };
+
+                if weak {
+                    let active = resolution
+                        .packages
+                        .get(&package_key)
+                        .is_some_and(|parent| parent.dependencies.contains(&resolved));
+                    if !active {
+                        continue;
+                    }
+                }
+
+                queue.push_back((resolved, requested.to_owned()));
+            } else {
+                queue.push_back((package_key.clone(), entry.clone()));
+            }
+        }
+    }
+
+    enabled
+}
+
+/// Quotes a feature name for `--cfg feature="..."`.
+fn quote_cfg(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Whether `path` is a loadable library artifact.
+fn is_library_artifact(path: &Path) -> bool {
+    path.extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| matches!(extension, "rlib" | "dll" | "so" | "dylib"))
 }
 
 /// `CARGO_CFG_*` variables derived from a target triple.
@@ -656,6 +1030,23 @@ fn target_env(triple: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Version of a package as a string, or an empty string when unresolved.
+fn package_version(key: &PackageKey) -> String {
+    key.version
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
+/// One numeric component of a package version.
+fn version_part(key: &PackageKey, index: usize) -> String {
+    package_version(key)
+        .split('.')
+        .nth(index)
+        .unwrap_or("0")
+        .to_owned()
+}
+
 /// Deterministic stamp distinguishing versions of the same crate.
 fn version_stamp(key: &PackageKey) -> String {
     key.version.as_ref().map_or_else(
@@ -664,7 +1055,7 @@ fn version_stamp(key: &PackageKey) -> String {
     )
 }
 
-/// Orders packages so every package comes after its local dependencies.
+/// Orders packages so every package comes after its dependencies.
 fn topological_order(
     packages: &BTreeMap<PackageKey, Package>,
     resolution: &Resolution,
@@ -726,15 +1117,16 @@ fn unit_dependencies(
     package: &Package,
     key: &PackageKey,
     resolution: &Resolution,
-    libraries: &BTreeMap<PackageKey, PathBuf>,
+    packages: &BTreeMap<PackageKey, Package>,
     kinds: &[DependencyKind],
+    platform: &Platform,
 ) -> Result<Vec<UnitDependency>, BuildError> {
     let resolved = resolution
         .packages
         .get(key)
         .map(|package| package.dependencies.clone())
         .unwrap_or_default();
-
+    let host = Platform::host();
     let mut dependencies = Vec::new();
 
     for declaration in package
@@ -742,6 +1134,18 @@ fn unit_dependencies(
         .iter()
         .filter(|dependency| kinds.contains(&dependency.kind))
     {
+        if let Some(target) = declaration.target.as_deref() {
+            let applicable = if declaration.kind == DependencyKind::Build {
+                &host
+            } else {
+                platform
+            };
+
+            if !applicable.applies(target)? {
+                continue;
+            }
+        }
+
         let name = declaration.package_name();
         let requirement = match &declaration.source {
             DependencySource::Registry { req, .. } => Some(req),
@@ -760,7 +1164,14 @@ fn unit_dependencies(
             continue;
         };
 
-        if !libraries.contains_key(resolved) {
+        let has_library = packages.get(resolved).is_some_and(|package| {
+            package
+                .targets
+                .iter()
+                .any(|target| matches!(target.kind, TargetKind::Lib | TargetKind::ProcMacro))
+        });
+
+        if !has_library {
             return Err(BuildError::UnresolvedDependency {
                 package: key.to_string(),
                 dependency: name.to_owned(),
@@ -781,10 +1192,11 @@ fn unit_dependencies(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     use openbuild_manifest::{Package, Workspace};
-    use openbuild_resolve::{PackageKey, Resolution, ResolvedPackage};
+    use openbuild_resolve::{PackageKey, Platform, Resolution, ResolvedPackage};
     use semver::Version;
 
     use super::{BuildPlan, CrateType, Profile};
@@ -797,33 +1209,40 @@ mod tests {
         package
     }
 
-    #[test]
-    fn rejects_packages_without_local_sources() {
-        let workspace = Workspace {
+    fn workspace(packages: Vec<Package>) -> Workspace {
+        Workspace {
             root: PathBuf::from("."),
             manifest_path: PathBuf::from("Cargo.toml"),
             resolver: openbuild_manifest::Resolver::V3,
-            packages: vec![package("app")],
+            packages,
             default_members: Vec::new(),
             exclude: Vec::new(),
-            dependencies: std::collections::BTreeMap::new(),
+            dependencies: BTreeMap::new(),
             package: openbuild_manifest::PackageMetadata::default(),
-            profiles: std::collections::BTreeMap::new(),
-        };
+            profiles: BTreeMap::new(),
+        }
+    }
 
+    fn host() -> Platform {
+        Platform::host()
+    }
+
+    #[test]
+    fn rejects_git_packages() {
+        let workspace = workspace(vec![package("app")]);
         let key = PackageKey {
-            name: "serde".to_owned(),
+            name: "gitdep".to_owned(),
             version: Some(Version::new(1, 0, 0)),
-            source: Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()),
+            source: Some("git+https://example.com/demo.git#abc".to_owned()),
         };
         let resolution = Resolution {
-            packages: std::collections::BTreeMap::from([(key, ResolvedPackage::default())]),
+            packages: BTreeMap::from([(key, ResolvedPackage::default())]),
             roots: Vec::new(),
         };
 
-        let error = BuildPlan::new(&workspace, &resolution, Profile::Debug, "target")
-            .expect_err("registry sources are not supported yet");
-        assert!(error.to_string().contains("registry or Git source"));
+        let error = BuildPlan::new(&workspace, &resolution, Profile::Debug, "target", &host())
+            .expect_err("git sources are not supported");
+        assert!(error.to_string().contains("Git packages"));
     }
 
     #[test]
@@ -841,22 +1260,11 @@ mod tests {
             src_path: PathBuf::from("src/main.rs"),
         });
 
-        let workspace = Workspace {
-            root: PathBuf::from("."),
-            manifest_path: PathBuf::from("Cargo.toml"),
-            resolver: openbuild_manifest::Resolver::V3,
-            packages: vec![app.clone(), core.clone()],
-            default_members: Vec::new(),
-            exclude: Vec::new(),
-            dependencies: std::collections::BTreeMap::new(),
-            package: openbuild_manifest::PackageMetadata::default(),
-            profiles: std::collections::BTreeMap::new(),
-        };
-
+        let workspace = workspace(vec![app.clone(), core.clone()]);
         let app_key = PackageKey::local(&app);
         let core_key = PackageKey::local(&core);
         let resolution = Resolution {
-            packages: std::collections::BTreeMap::from([
+            packages: BTreeMap::from([
                 (
                     app_key.clone(),
                     ResolvedPackage {
@@ -869,8 +1277,8 @@ mod tests {
             roots: vec![app_key],
         };
 
-        let plan =
-            BuildPlan::new(&workspace, &resolution, Profile::Debug, "target").expect("plans");
+        let plan = BuildPlan::new(&workspace, &resolution, Profile::Debug, "target", &host())
+            .expect("plans");
         let kinds: Vec<(String, CrateType)> = plan
             .units()
             .iter()
@@ -885,5 +1293,32 @@ mod tests {
             ]
         );
         assert_eq!(plan.executables().len(), 1);
+    }
+
+    #[test]
+    fn plans_proc_macros_as_loadable_libraries() {
+        let mut macros = package("macros");
+        macros.targets.push(openbuild_manifest::Target {
+            name: "macros".to_owned(),
+            kind: openbuild_manifest::TargetKind::ProcMacro,
+            src_path: PathBuf::from("src/lib.rs"),
+        });
+
+        let workspace = workspace(vec![macros.clone()]);
+        let key = PackageKey::local(&macros);
+        let resolution = Resolution {
+            packages: BTreeMap::from([(key, ResolvedPackage::default())]),
+            roots: Vec::new(),
+        };
+
+        let plan = BuildPlan::new(&workspace, &resolution, Profile::Debug, "target", &host())
+            .expect("plans");
+        let unit = &plan.units()[0];
+
+        assert_eq!(unit.crate_type, CrateType::ProcMacro);
+        assert_eq!(
+            unit.output, None,
+            "library artifacts are named by rustc after compilation"
+        );
     }
 }

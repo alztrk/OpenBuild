@@ -1377,6 +1377,7 @@ version = "0.1.0"
 dependencies = [
  "openbuild-buildscript",
  "openbuild-manifest",
+ "openbuild-pkg",
  "openbuild-resolve",
  "openbuild-toolchain",
  "semver",

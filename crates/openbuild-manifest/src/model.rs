@@ -101,6 +101,8 @@ impl Resolver {
 pub enum TargetKind {
     /// Library target.
     Lib,
+    /// Procedural-macro library target.
+    ProcMacro,
     /// Binary target.
     Bin,
     /// Integration test target.

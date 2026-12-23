@@ -72,7 +72,7 @@ fn project(with_lockfile: bool) -> TempDir {
 
 /// Populates the content-addressed pool with an extracted crate.
 fn populate_pool(home: &Path) {
-    let package = home.join("src").join(CHECKSUM).join("demo-0.1.0");
+    let package = home.join("src").join(CHECKSUM);
     fs::create_dir_all(package.join("src")).expect("creates pool entry");
     fs::write(package.join("src").join("lib.rs"), "pub fn demo() {}\n").expect("writes source");
 }

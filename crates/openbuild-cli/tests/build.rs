@@ -49,6 +49,63 @@ fn run(args: &[&str]) -> Output {
         .expect("runs openbuild")
 }
 
+fn run_with_home(args: &[&str], home: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_openbuild"))
+        .args(args)
+        .env("OPENBUILD_HOME", home)
+        .output()
+        .expect("runs openbuild")
+}
+
+const CHECKSUM: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MACRO_CHECKSUM: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// Creates `home/src/<checksum>` with a manifest and sources, matching the
+/// layout `openbuild fetch` produces.
+fn write_pool_crate(
+    home: &Path,
+    checksum: &str,
+    _name: &str,
+    _version: &str,
+    manifest: &str,
+    files: &[(&str, &str)],
+) {
+    let root = home.join("src").join(checksum);
+    fs::create_dir_all(root.join("src")).expect("pool source dir");
+    fs::write(root.join("Cargo.toml"), manifest).expect("pool manifest");
+
+    for (path, contents) in files {
+        let file = root.join(path);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).expect("pool file dir");
+        }
+        fs::write(file, contents).expect("pool source");
+    }
+}
+
+/// Creates an app project with the given dependency lines and lockfile.
+fn locked_project(dir: &Path, dependencies: &str, main: &str, lockfile: &str) -> PathBuf {
+    let project = dir.join("project");
+    fs::create_dir_all(project.join("src")).expect("project src");
+    fs::write(
+        project.join("Cargo.toml"),
+        format!(
+            "[package]\n\
+             name = \"app\"\n\
+             version = \"0.1.0\"\n\
+             edition = \"2021\"\n\
+             \n\
+             [dependencies]\n\
+             {dependencies}"
+        ),
+    )
+    .expect("project manifest");
+    fs::write(project.join("src/main.rs"), main).expect("project source");
+    fs::write(project.join("Cargo.lock"), lockfile).expect("project lockfile");
+
+    project
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -202,4 +259,169 @@ fn build_and_run_reject_unknown_arguments() {
         assert!(!output.status.success(), "{command} accepts no --nope");
         assert!(stderr(&output).contains("unrecognized argument"));
     }
+}
+
+#[test]
+fn builds_a_registry_crate_with_default_features() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = dir.path().join("home");
+    write_pool_crate(
+        &home,
+        CHECKSUM,
+        "helper",
+        "0.1.0",
+        "[package]\n\
+         name = \"helper\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2021\"\n\
+         \n\
+         [features]\n\
+         default = [\"loud\"]\n\
+         loud = []\n",
+        &[(
+            "src/lib.rs",
+            "#[cfg(feature = \"loud\")]\n\
+             pub fn value() -> u32 { 42 }\n\
+             #[cfg(not(feature = \"loud\"))]\n\
+             pub fn value() -> u32 { 0 }\n",
+        )],
+    );
+
+    let lockfile = format!(
+        "version = 4\n\
+         \n\
+         [[package]]\n\
+         name = \"app\"\n\
+         version = \"0.1.0\"\n\
+         dependencies = [\n\
+         \x20\"helper\",\n\
+         ]\n\
+         \n\
+         [[package]]\n\
+         name = \"helper\"\n\
+         version = \"0.1.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"{CHECKSUM}\"\n"
+    );
+    let project = locked_project(
+        dir.path(),
+        "helper = \"0.1.0\"\n",
+        "fn main() { println!(\"{}\", helper::value()); }\n",
+        &lockfile,
+    );
+
+    let output = run_with_home(
+        &["run", "--manifest-path", &project.to_string_lossy()],
+        &home,
+    );
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("42"),
+        "stdout: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn builds_and_loads_proc_macros() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = dir.path().join("home");
+    write_pool_crate(
+        &home,
+        MACRO_CHECKSUM,
+        "macro_helper",
+        "0.1.0",
+        "[package]\n\
+         name = \"macro_helper\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2021\"\n\
+         \n\
+         [lib]\n\
+         proc-macro = true\n",
+        &[(
+            "src/lib.rs",
+            "use proc_macro::TokenStream;\n\
+             \n\
+             #[proc_macro]\n\
+             pub fn answer(_input: TokenStream) -> TokenStream {\n\
+             \x20   \"42u32\".parse().expect(\"valid tokens\")\n\
+             }\n",
+        )],
+    );
+
+    let lockfile = format!(
+        "version = 4\n\
+         \n\
+         [[package]]\n\
+         name = \"app\"\n\
+         version = \"0.1.0\"\n\
+         dependencies = [\n\
+         \x20\"macro_helper\",\n\
+         ]\n\
+         \n\
+         [[package]]\n\
+         name = \"macro_helper\"\n\
+         version = \"0.1.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"{MACRO_CHECKSUM}\"\n"
+    );
+    let project = locked_project(
+        dir.path(),
+        "macro_helper = \"0.1.0\"\n",
+        "fn main() { println!(\"{}\", macro_helper::answer!()); }\n",
+        &lockfile,
+    );
+
+    let output = run_with_home(
+        &["run", "--manifest-path", &project.to_string_lossy()],
+        &home,
+    );
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("42"),
+        "stdout: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn build_reports_missing_sources() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = dir.path().join("home");
+    let lockfile = format!(
+        "version = 4\n\
+         \n\
+         [[package]]\n\
+         name = \"app\"\n\
+         version = \"0.1.0\"\n\
+         dependencies = [\n\
+         \x20\"helper\",\n\
+         ]\n\
+         \n\
+         [[package]]\n\
+         name = \"helper\"\n\
+         version = \"0.1.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"{CHECKSUM}\"\n"
+    );
+    let project = locked_project(
+        dir.path(),
+        "helper = \"0.1.0\"\n",
+        "fn main() {}\n",
+        &lockfile,
+    );
+
+    let output = run_with_home(
+        &["build", "--manifest-path", &project.to_string_lossy()],
+        &home,
+    );
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("openbuild fetch"),
+        "stderr: {}",
+        stderr(&output)
+    );
 }

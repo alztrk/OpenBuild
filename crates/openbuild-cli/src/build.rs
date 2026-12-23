@@ -90,6 +90,7 @@ pub fn prepare(options: &BuildOptions) -> Result<(BuildPlan, Toolchain), String>
         &resolution,
         profile,
         workspace.root.join("target"),
+        &platform,
     )
     .map_err(|error| error.to_string())?;
 

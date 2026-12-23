@@ -32,8 +32,8 @@ impl ProjectInfo {
     #[must_use]
     pub fn from_session(session: &Session) -> Self {
         Self::new(
-            session.manifest.name.as_str(),
-            session.manifest.version.as_str(),
+            session.package.name.as_str(),
+            session.package.version.to_string(),
         )
     }
 }

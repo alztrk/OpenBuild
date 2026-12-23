@@ -1,0 +1,12 @@
+# Fixture: a native OpenBuild manifest, read without any Cargo.toml.
+[package]
+name = "native-demo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+minimal-bin = { path = "../minimal-bin" }
+
+[features]
+default = ["greeting"]
+greeting = []

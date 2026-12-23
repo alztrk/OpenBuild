@@ -5,7 +5,7 @@
 //! `rustc-link-lib`, `rustc-env`, `rerun-if-changed`, ...). Depends on
 //! `openbuild-manifest` and `openbuild-toolchain`.
 
-use openbuild_manifest::Manifest;
+use openbuild_manifest::Package;
 use openbuild_toolchain::Toolchain;
 
 /// A build-script plan for one package.
@@ -20,7 +20,7 @@ pub struct BuildScript {
 impl BuildScript {
     /// Plans the build script of a package for a toolchain.
     #[must_use]
-    pub fn new(manifest: &Manifest, toolchain: &Toolchain) -> Self {
+    pub fn new(manifest: &Package, toolchain: &Toolchain) -> Self {
         Self {
             package: manifest.name.clone(),
             toolchain: toolchain.clone(),
@@ -30,14 +30,18 @@ impl BuildScript {
 
 #[cfg(test)]
 mod tests {
-    use openbuild_manifest::Manifest;
+    use openbuild_manifest::Package;
     use openbuild_toolchain::Toolchain;
+    use semver::Version;
 
     use super::BuildScript;
 
     #[test]
     fn keeps_package_and_toolchain() {
-        let script = BuildScript::new(&Manifest::new("demo", "0.1.0"), &Toolchain::new("stable"));
+        let script = BuildScript::new(
+            &Package::new("demo", Version::new(0, 1, 0)),
+            &Toolchain::new("stable"),
+        );
 
         assert_eq!(script.package, "demo");
         assert_eq!(script.toolchain.name, "stable");

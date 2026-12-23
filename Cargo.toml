@@ -22,6 +22,13 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+# External shared dependencies.
+cfg-expr = { version = "0.20", features = ["targets"] }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.8"
+
 # Internal crates. Edges follow the layered architecture documented in
 # ARCHITECTURE.md and must stay acyclic.
 openbuild-manifest = { path = "crates/openbuild-manifest", version = "0.1.0" }

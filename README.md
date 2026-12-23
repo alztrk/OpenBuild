@@ -8,8 +8,9 @@ compatibility with `Cargo.toml`, `Cargo.lock`, the `CARGO_*` build-script
 environment and the `cargo::` directive protocol, while sharing a
 machine-wide content-addressed cache across projects and Git worktrees.
 
-> Phase 0: this repository currently contains the workspace skeleton and the
-> architectural contracts. The CLI exposes `--help` and `--version` only.
+> Phase 1A: this repository currently contains the workspace skeleton, the
+> manifest/lockfile layer and the `openbuild tree` command. The CLI exposes
+> `--help`, `--version` and `tree`.
 
 ## Workspace layout
 

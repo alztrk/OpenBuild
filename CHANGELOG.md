@@ -18,3 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixture projects for a dependency-free binary, a workspace with a path
   dependency and a build script that sets a `cfg` flag.
 - `openbuild` CLI with working `--help` and `--version`.
+- Phase 1A: `Cargo.toml` (editions 2015-2024, resolver 1/2/3, workspace
+  inheritance, target-specific dependencies, auto-discovered targets) and
+  native `openbuild.toml` parsing, `Cargo.lock` v3/v4 and `openbuild.lock`
+  reading/writing, `cfg()`-aware feature unification and the `openbuild tree`
+  command (`--manifest-path`, `--target`, `-d`, `-i`, `-e features`).

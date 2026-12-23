@@ -16,3 +16,6 @@ openbuild-manifest.workspace = true
 openbuild-pkg.workspace = true
 openbuild-resolve.workspace = true
 openbuild-toolchain.workspace = true
+
+[dev-dependencies]
+semver.workspace = true

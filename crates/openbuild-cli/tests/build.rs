@@ -425,3 +425,125 @@ fn build_reports_missing_sources() {
         stderr(&output)
     );
 }
+
+#[test]
+fn check_type_checks_without_linking() {
+    let dir = fixture("minimal-bin");
+    let project = path(&dir, "minimal-bin");
+
+    let output = run(&["check", "--manifest-path", &project]);
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("check: 1 units"));
+    assert!(
+        !dir.path()
+            .join("minimal-bin")
+            .join("target")
+            .join("debug")
+            .join(format!("minimal-bin{EXE_SUFFIX}"))
+            .exists(),
+        "check must not link a binary"
+    );
+}
+
+#[test]
+fn check_reports_type_errors() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("broken");
+    fs::create_dir_all(project.join("src")).expect("src dir");
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"broken\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("manifest");
+    fs::write(project.join("src/main.rs"), "fn main() { 1 + \"x\" }\n").expect("source");
+
+    let output = run(&["check", "--manifest-path", &project.to_string_lossy()]);
+
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("failed to compile"),
+        "stderr: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn clean_removes_artifacts() {
+    let dir = fixture("minimal-bin");
+    let project = path(&dir, "minimal-bin");
+
+    assert!(
+        run(&["build", "--manifest-path", &project])
+            .status
+            .success()
+    );
+    let target = dir.path().join("minimal-bin").join("target");
+    assert!(target.exists());
+
+    let output = run(&["clean", "--manifest-path", &project]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(!target.exists(), "clean removes the whole target dir");
+
+    let again = run(&["clean", "--manifest-path", &project]);
+    assert!(again.status.success());
+    assert!(stdout(&again).contains("nothing to remove"));
+}
+
+#[test]
+fn clean_release_keeps_debug_artifacts() {
+    let dir = fixture("minimal-bin");
+    let project = path(&dir, "minimal-bin");
+
+    assert!(
+        run(&["build", "--manifest-path", &project, "--release"])
+            .status
+            .success()
+    );
+    assert!(
+        run(&["build", "--manifest-path", &project])
+            .status
+            .success()
+    );
+
+    let target = dir.path().join("minimal-bin").join("target");
+    let output = run(&["clean", "--manifest-path", &project, "--release"]);
+
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(!target.join("release").exists());
+    assert!(target.join("debug").exists());
+}
+
+#[test]
+fn rustflags_reach_rustc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("flags");
+    fs::create_dir_all(project.join("src")).expect("src dir");
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"flags\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("manifest");
+    fs::write(
+        project.join("src/main.rs"),
+        "fn main() {\n\
+         #[cfg(extra_flag)]\n\
+         println!(\"extra\");\n\
+         #[cfg(not(extra_flag))]\n\
+         println!(\"plain\");\n\
+         }\n",
+    )
+    .expect("source");
+
+    let plain = run(&["run", "--manifest-path", &project.to_string_lossy()]);
+    assert!(plain.status.success(), "stderr: {}", stderr(&plain));
+    assert!(stdout(&plain).contains("plain"));
+
+    let flagged = Command::new(env!("CARGO_BIN_EXE_openbuild"))
+        .args(["run", "--manifest-path", &project.to_string_lossy()])
+        .env("RUSTFLAGS", "--cfg extra_flag")
+        .output()
+        .expect("runs openbuild");
+    assert!(flagged.status.success(), "stderr: {}", stderr(&flagged));
+    assert!(stdout(&flagged).contains("extra"));
+}

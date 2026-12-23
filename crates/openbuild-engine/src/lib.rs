@@ -152,6 +152,15 @@ impl Profile {
     }
 }
 
+/// Whether units are fully built or only type-checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildMode {
+    /// Produce real artifacts.
+    Build,
+    /// Produce metadata only.
+    Check,
+}
+
 /// Kind of artifact a unit produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrateType {
@@ -452,6 +461,26 @@ impl BuildPlan {
     ///
     /// Returns the compiler diagnostics of the first unit that fails.
     pub fn build(&self, toolchain: &Toolchain) -> Result<BuildReport, BuildError> {
+        self.compile_all(toolchain, BuildMode::Build)
+    }
+
+    /// Type-checks every unit, emitting metadata only (like `cargo check`).
+    ///
+    /// Build scripts are still compiled and run, because their output affects
+    /// the metadata of their package.
+    ///
+    /// # Errors
+    ///
+    /// Returns the compiler diagnostics of the first unit that fails.
+    pub fn check(&self, toolchain: &Toolchain) -> Result<BuildReport, BuildError> {
+        self.compile_all(toolchain, BuildMode::Check)
+    }
+
+    fn compile_all(
+        &self,
+        toolchain: &Toolchain,
+        mode: BuildMode,
+    ) -> Result<BuildReport, BuildError> {
         let deps_dir = self.target_dir.join(self.profile.directory()).join("deps");
         std::fs::create_dir_all(&deps_dir).map_err(|source| BuildError::Io {
             path: deps_dir.clone(),
@@ -463,7 +492,7 @@ impl BuildPlan {
 
         for unit in &self.units {
             let artifact = if unit.crate_type == CrateType::BuildScript {
-                self.compile(unit, toolchain, &deps_dir, &libraries, None, None)?;
+                self.compile(unit, toolchain, &deps_dir, &libraries, None, None, mode)?;
                 let output = self.run_build_script(unit, toolchain)?;
                 script_outputs.insert(unit.package.clone(), output);
                 None
@@ -477,6 +506,7 @@ impl BuildPlan {
                     &libraries,
                     script_outputs.get(&unit.package),
                     out_dir.as_deref(),
+                    mode,
                 )?
             };
 
@@ -515,7 +545,7 @@ impl BuildPlan {
         }
     }
 
-    #[allow(clippy::too_many_lines)] // one rustc invocation, kept together for readability
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // one rustc invocation, kept together for readability
     fn compile(
         &self,
         unit: &Unit,
@@ -524,7 +554,14 @@ impl BuildPlan {
         libraries: &BTreeMap<PackageKey, PathBuf>,
         script: Option<&BuildScriptOutput>,
         out_dir: Option<&Path>,
+        mode: BuildMode,
     ) -> Result<Option<PathBuf>, BuildError> {
+        // Build scripts always run as real binaries, even during `check`.
+        let mode = if unit.crate_type == CrateType::BuildScript {
+            BuildMode::Build
+        } else {
+            mode
+        };
         if let Some(parent) = unit.output.as_deref().and_then(Path::parent) {
             std::fs::create_dir_all(parent).map_err(|source| BuildError::Io {
                 path: parent.to_path_buf(),
@@ -533,7 +570,8 @@ impl BuildPlan {
         }
 
         let is_library = matches!(unit.crate_type, CrateType::Lib | CrateType::ProcMacro);
-        let staging = if is_library {
+        let uses_staging = is_library || mode == BuildMode::Check;
+        let staging = if uses_staging {
             let staging = self.staging_dir(unit);
             if staging.exists() {
                 let _ = std::fs::remove_dir_all(&staging);
@@ -572,6 +610,10 @@ impl BuildPlan {
             .env("CARGO_PKG_VERSION_MINOR", version_part(&unit.package, 1))
             .env("CARGO_PKG_VERSION_PATCH", version_part(&unit.package, 2));
 
+        if mode == BuildMode::Check {
+            command.arg("--emit=metadata");
+        }
+
         if let Some(staging) = &staging {
             // Let rustc name the artifact with its content hash; it is moved
             // into `deps_dir` afterwards so transitive dependencies can be
@@ -594,6 +636,13 @@ impl BuildPlan {
             Profile::Release => {
                 command.arg("-C").arg("opt-level=3");
             }
+        }
+
+        for flag in rustflags(
+            std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
+            std::env::var("RUSTFLAGS").ok().as_deref(),
+        ) {
+            command.arg(flag);
         }
 
         for feature in &unit.features {
@@ -653,6 +702,11 @@ impl BuildPlan {
             return Ok(None);
         };
 
+        if !is_library {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Ok(None);
+        }
+
         let mut produced: Vec<PathBuf> = std::fs::read_dir(&staging)
             .map_err(|source| BuildError::Io {
                 path: staging.clone(),
@@ -660,7 +714,7 @@ impl BuildPlan {
             })?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| is_library_artifact(path))
+            .filter(|path| is_library_artifact(path, mode))
             .collect();
         produced.sort();
 
@@ -986,11 +1040,14 @@ fn quote_cfg(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Whether `path` is a loadable library artifact.
-fn is_library_artifact(path: &Path) -> bool {
+/// Whether `path` is a loadable library artifact for `mode`.
+fn is_library_artifact(path: &Path, mode: BuildMode) -> bool {
     path.extension()
         .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|extension| matches!(extension, "rlib" | "dll" | "so" | "dylib"))
+        .is_some_and(|extension| match mode {
+            BuildMode::Build => matches!(extension, "rlib" | "dll" | "so" | "dylib"),
+            BuildMode::Check => extension == "rmeta",
+        })
 }
 
 /// `CARGO_CFG_*` variables derived from a target triple.
@@ -1028,6 +1085,24 @@ fn target_env(triple: &str) -> Vec<(&'static str, String)> {
             if arch.contains("64") { "64" } else { "32" }.to_owned(),
         ),
     ]
+}
+
+/// Splits user rustflags, preferring Cargo's encoded form.
+///
+/// `CARGO_ENCODED_RUSTFLAGS` separates flags with the unit separator (0x1f),
+/// while `RUSTFLAGS` is split on whitespace.
+fn rustflags(encoded: Option<&str>, plain: Option<&str>) -> Vec<String> {
+    if let Some(encoded) = encoded {
+        return encoded
+            .split('\u{1f}')
+            .filter(|flag| !flag.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+
+    plain
+        .map(|flags| flags.split_whitespace().map(ToOwned::to_owned).collect())
+        .unwrap_or_default()
 }
 
 /// Version of a package as a string, or an empty string when unresolved.
@@ -1243,6 +1318,19 @@ mod tests {
         let error = BuildPlan::new(&workspace, &resolution, Profile::Debug, "target", &host())
             .expect_err("git sources are not supported");
         assert!(error.to_string().contains("Git packages"));
+    }
+
+    #[test]
+    fn parses_rustflags() {
+        assert_eq!(
+            super::rustflags(None, Some("-C opt-level=1 --cfg demo")),
+            ["-C", "opt-level=1", "--cfg", "demo"]
+        );
+        assert_eq!(
+            super::rustflags(Some("-C\u{1f}opt-level=1"), Some("ignored")),
+            ["-C", "opt-level=1"]
+        );
+        assert_eq!(super::rustflags(None, None), Vec::<String>::new());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The `openbuild` command-line interface.
 
 mod build;
+mod clean;
 mod fetch;
 mod run;
 mod tree;
@@ -17,7 +18,9 @@ Commands:
   tree   Display the dependency tree
   fetch  Resolve and download dependencies
   build  Compile the workspace
+  check  Type-check the workspace
   run    Compile and run a binary
+  clean  Remove build artifacts
 
 Options:
   -h, --help     Print help
@@ -38,7 +41,9 @@ fn main() -> ExitCode {
         Some("tree") => finish(tree::run(&args[1..])),
         Some("fetch") => finish(fetch::run(&args[1..])),
         Some("build") => finish(build::run(&args[1..])),
+        Some("check") => finish(build::run_check(&args[1..])),
         Some("run") => finish(run::run(&args[1..])),
+        Some("clean") => finish(clean::run(&args[1..])),
         Some(other) => {
             eprintln!("error: unrecognized command `{other}`");
             eprintln!();

@@ -39,6 +39,37 @@ impl Default for BuildOptions {
     }
 }
 
+/// Usage text of the `check` subcommand.
+pub const CHECK_USAGE: &str = "\
+Usage: openbuild check [OPTIONS]
+
+Options:
+  --manifest-path <PATH>  Path to a manifest or a directory (default: .)
+  --target <TRIPLE>       Target triple (only the host is supported so far)
+  --release               Check with the release profile
+  -h, --help              Print this help";
+
+/// Runs the `check` subcommand.
+pub fn run_check(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("{CHECK_USAGE}");
+        return Ok(());
+    }
+
+    let options = parse_args(args)?;
+    let (plan, toolchain) = prepare(&options)?;
+    let started = Instant::now();
+    let report = plan.check(&toolchain).map_err(|error| error.to_string())?;
+
+    println!(
+        "check: {} units in {:.2?}",
+        report.compiled,
+        started.elapsed()
+    );
+
+    Ok(())
+}
+
 /// Runs the `build` subcommand.
 pub fn run(args: &[String]) -> Result<(), String> {
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {

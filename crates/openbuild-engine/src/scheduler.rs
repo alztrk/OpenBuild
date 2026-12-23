@@ -13,9 +13,8 @@ use openbuild_toolchain::Toolchain;
 use serde::Deserialize;
 
 use crate::fingerprint::{
-    SavedBuildScriptOutput, UnitFingerprint, combined_fingerprint_hash, compute_config_hash,
-    compute_unit_hash, hash_inputs, is_fresh, load_fingerprint, save_fingerprint,
-    snapshot_build_script_watches,
+    SavedBuildScriptOutput, UnitFingerprint, compute_config_hash, compute_unit_hash, hash_inputs,
+    is_fresh, load_fingerprint, save_fingerprint, snapshot_build_script_watches,
 };
 use crate::profile::ProfileSettings;
 use crate::{BuildError, BuildMode, BuildPlan, BuildReport, CrateType, Unit};
@@ -73,7 +72,6 @@ enum WorkerEvent {
 struct UnitOutcome {
     artifact: Option<PathBuf>,
     meta_artifact: Option<PathBuf>,
-    fingerprint: UnitFingerprint,
     script_output: Option<BuildScriptOutput>,
     rebuilt: bool,
 }
@@ -143,8 +141,6 @@ pub(crate) fn execute_plan(
     let mut meta_paths: Vec<Option<PathBuf>> = vec![None; count];
     let mut link_artifacts: Vec<Option<PathBuf>> = vec![None; count];
     let mut rebuilt_flags = vec![false; count];
-    let mut config_hashes: Vec<Option<String>> = vec![None; count];
-    let mut combined_hashes: Vec<Option<String>> = vec![None; count];
     let mut script_outputs: BTreeMap<PackageKey, BuildScriptOutput> = BTreeMap::new();
     let mut cached_count = 0usize;
     let mut compiled_count = 0usize;
@@ -194,17 +190,25 @@ pub(crate) fn execute_plan(
                         .chain(meta.build_script_dep.iter())
                         .any(|&dep| rebuilt_flags[dep]);
 
+                    // A dependency that is still running is guaranteed to be
+                    // rebuilt, so freshness can only be checked once every
+                    // dependency is Done.
                     let dep_hashes_ready = meta
                         .direct_deps
                         .iter()
                         .chain(meta.build_script_dep.iter())
-                        .all(|&dep| combined_hashes[dep].is_some());
+                        .all(|&dep| states[dep] == UnitState::Done);
 
+                    // Dependency unit hashes are stable across runs (they only
+                    // depend on the plan), unlike hashes of compiled inputs,
+                    // which are not known yet while a dependency is still
+                    // pipelining. Rebuilt dependencies are handled separately
+                    // through `any_dep_rebuilt`.
                     let dep_config_hashes: Vec<String> = meta
                         .direct_deps
                         .iter()
                         .chain(meta.build_script_dep.iter())
-                        .filter_map(|&dep| combined_hashes[dep].clone())
+                        .map(|&dep| metas[dep].unit_hash.clone())
                         .collect();
 
                     let script_output = if unit.crate_type == CrateType::BuildScript {
@@ -232,8 +236,6 @@ pub(crate) fn execute_plan(
                             states[index] = UnitState::Done;
                             cached_count += 1;
                             rebuilt_flags[index] = false;
-                            config_hashes[index] = Some(config_hash);
-                            combined_hashes[index] = Some(combined_fingerprint_hash(&saved));
                             if let Some(first_artifact) = saved.artifacts.first() {
                                 link_artifacts[index] = Some(PathBuf::from(first_artifact));
                             }
@@ -376,8 +378,6 @@ pub(crate) fn execute_plan(
                     if let Some(script_output) = outcome.script_output {
                         script_outputs.insert(plan.units[index].package.clone(), script_output);
                     }
-                    config_hashes[index] = Some(outcome.fingerprint.config_hash.clone());
-                    combined_hashes[index] = Some(combined_fingerprint_hash(&outcome.fingerprint));
                 }
             }
         }
@@ -992,7 +992,6 @@ fn run_unit_job(
     Ok(UnitOutcome {
         artifact: final_artifact,
         meta_artifact: emitted_meta,
-        fingerprint,
         script_output,
         rebuilt: true,
     })

@@ -386,17 +386,6 @@ pub(crate) fn is_fresh(
     true
 }
 
-/// Combines all input hashes of a unit into a single hash for downstream cache invalidation.
-pub(crate) fn combined_fingerprint_hash(fingerprint: &UnitFingerprint) -> String {
-    let mut hasher = Sha256::new();
-    update_str(&mut hasher, &fingerprint.config_hash);
-    for (path, hash) in &fingerprint.inputs {
-        update_str(&mut hasher, path);
-        update_str(&mut hasher, hash);
-    }
-    hex_full(&hasher.finalize())
-}
-
 fn crate_type_tag(crate_type: CrateType) -> &'static str {
     match crate_type {
         CrateType::Lib => "lib",

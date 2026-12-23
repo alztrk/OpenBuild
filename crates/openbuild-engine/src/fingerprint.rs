@@ -204,21 +204,107 @@ pub(crate) fn compute_unit_hash(
     hasher.finalize().to_hex()[..SHORT_HASH_LEN].to_owned()
 }
 
-/// Computes the global CAS action cache key for a registry unit whose source
-/// directory is content-addressed by its archive SHA-256.
+/// Computes the global CAS action cache key for a unit.
+///
+/// `source_id` is the content identity of the package sources (the registry
+/// archive checksum, or a hash of the source tree for local and Git
+/// packages), so editing a local source always changes the key. `script_hash`
+/// covers the output of the package's build script when it has one.
 pub(crate) fn compute_cas_action_key(
     unit_hash: &str,
-    pool_checksum: &str,
+    source_id: &str,
     dep_cas_keys: &[Option<String>],
+    script_hash: Option<&str>,
 ) -> String {
     let mut hasher = Hasher::new();
-    update_str(&mut hasher, "openbuild-ac-v1");
+    update_str(&mut hasher, "openbuild-ac-v2");
     update_str(&mut hasher, unit_hash);
-    update_str(&mut hasher, pool_checksum);
+    update_str(&mut hasher, source_id);
     for dep in dep_cas_keys {
         update_str(&mut hasher, dep.as_deref().unwrap_or("local"));
     }
+    if let Some(script) = script_hash {
+        update_str(&mut hasher, "script");
+        update_str(&mut hasher, script);
+    }
     hasher.finalize().to_hex().to_string()
+}
+
+/// Hashes everything in a build script's output that can affect dependents.
+pub(crate) fn script_output_hash(script: &BuildScriptOutput) -> String {
+    let mut hasher = Hasher::new();
+    update_str(&mut hasher, "openbuild-script-v1");
+    for cfg in &script.cfgs {
+        update_str(&mut hasher, "cfg");
+        update_str(&mut hasher, cfg);
+    }
+    for check in &script.check_cfgs {
+        update_str(&mut hasher, "check-cfg");
+        update_str(&mut hasher, check);
+    }
+    for (name, value) in &script.env {
+        update_str(&mut hasher, "env");
+        update_str(&mut hasher, name);
+        update_str(&mut hasher, value);
+    }
+    for (name, value) in &script.metadata {
+        update_str(&mut hasher, "metadata");
+        update_str(&mut hasher, name);
+        update_str(&mut hasher, value);
+    }
+    for library in &script.link_libs {
+        update_str(&mut hasher, "link-lib");
+        update_str(&mut hasher, library);
+    }
+    for search in &script.link_search {
+        update_str(&mut hasher, "link-search");
+        update_str(&mut hasher, search);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Content identity of a package's source tree.
+///
+/// Paths are hashed relative to `root`, so the same sources in two worktrees
+/// produce the same identity.
+pub(crate) fn package_source_hash(root: &Path, cache: &HashCache) -> io::Result<String> {
+    let mut hasher = Hasher::new();
+    update_str(&mut hasher, "openbuild-source-v1");
+    hash_source_dir(root, root, cache, &mut hasher)?;
+
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn hash_source_dir(
+    root: &Path,
+    directory: &Path,
+    cache: &HashCache,
+    hasher: &mut Hasher,
+) -> io::Result<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let name = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or_default();
+        if path.is_dir() {
+            if matches!(name, "target" | ".git" | ".openbuild") {
+                continue;
+            }
+            hash_source_dir(root, &path, cache, hasher)?;
+        } else if path.is_file() {
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            update_str(hasher, &relative.to_string_lossy().replace('\\', "/"));
+            update_str(hasher, &cache.hash_path(&path)?);
+        }
+    }
+
+    Ok(())
 }
 
 /// Extracts the 64-char hex archive checksum when `package_root` lives inside
@@ -332,14 +418,20 @@ fn split_dep_line(line: &str) -> Option<(&str, &str)> {
 
 /// Returns `true` when every input path recorded in `inputs` lives inside
 /// `package_root` (required before publishing an artifact into the global CAS).
-pub(crate) fn inputs_confined_to_root(
-    inputs: &BTreeMap<String, String>,
-    package_root: &Path,
-) -> bool {
+pub(crate) fn inputs_confined_to_root(inputs: &BTreeMap<String, String>, roots: &[&Path]) -> bool {
+    let roots: Vec<PathBuf> = roots.iter().map(|root| absolute_path(root)).collect();
+
     !inputs.is_empty()
-        && inputs
-            .keys()
-            .all(|path| Path::new(path).starts_with(package_root))
+        && inputs.keys().all(|path| {
+            let path = absolute_path(Path::new(path));
+            roots.iter().any(|root| path.starts_with(root))
+        })
+}
+
+/// Makes `path` absolute and drops `.` components without touching the
+/// filesystem.
+fn absolute_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Hashes every input file referenced by `dep_info_path`.
@@ -639,11 +731,19 @@ C:\\proj\\src\\main.rs:\n";
     }
 
     #[test]
-    fn checks_inputs_confined_to_package_root() {
-        let root = std::path::Path::new("/pool/abc");
-        let confined = BTreeMap::from([("/pool/abc/src/lib.rs".to_owned(), "h".to_owned())]);
-        let escaped = BTreeMap::from([("/etc/passwd".to_owned(), "h".to_owned())]);
-        assert!(inputs_confined_to_root(&confined, root));
-        assert!(!inputs_confined_to_root(&escaped, root));
+    fn checks_inputs_confined_to_allowed_roots() {
+        let root = std::path::Path::new("pool/abc");
+        let out = std::path::Path::new("target/debug/build/demo/out");
+        let confined = BTreeMap::from([("pool/abc/src/lib.rs".to_owned(), "h".to_owned())]);
+        let generated = BTreeMap::from([(
+            "target/debug/build/demo/out/private.rs".to_owned(),
+            "h".to_owned(),
+        )]);
+        let escaped = BTreeMap::from([("elsewhere/passwd".to_owned(), "h".to_owned())]);
+
+        assert!(inputs_confined_to_root(&confined, &[root]));
+        assert!(inputs_confined_to_root(&generated, &[root, out]));
+        assert!(!inputs_confined_to_root(&escaped, &[root, out]));
+        assert!(!inputs_confined_to_root(&BTreeMap::new(), &[root]));
     }
 }

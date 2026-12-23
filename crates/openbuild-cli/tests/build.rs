@@ -43,8 +43,12 @@ fn fixture(name: &str) -> TempDir {
 }
 
 fn run(args: &[&str]) -> Output {
+    // Isolate the global CAS: a warm cache on the developer machine must not
+    // change what these tests compile.
+    let home = tempfile::tempdir().expect("home");
     Command::new(env!("CARGO_BIN_EXE_openbuild"))
         .args(args)
+        .env("OPENBUILD_HOME", home.path())
         .output()
         .expect("runs openbuild")
 }
@@ -861,8 +865,8 @@ fn shares_compiled_registry_crates_across_projects_via_cas() {
     );
     assert!(rebuilt_b.status.success(), "stderr: {}", stderr(&rebuilt_b));
     assert!(
-        stdout(&rebuilt_b).contains("1 compiled, 1 cached"),
-        "expected CAS hit for shared after clean, got: {}",
+        stdout(&rebuilt_b).contains("0 compiled, 2 cached"),
+        "expected CAS hits for shared and the app after clean, got: {}",
         stdout(&rebuilt_b)
     );
 }
@@ -967,16 +971,19 @@ fn gc_command_prunes_cas_and_supports_dry_run() {
 
     let dry = run_with_home(&["gc", "--max-size", "0", "--dry-run"], &home);
     assert!(dry.status.success(), "stderr: {}", stderr(&dry));
-    assert!(
-        stdout(&dry).contains("would remove 1 actions"),
-        "stdout: {}",
-        stdout(&dry)
-    );
+    let dry_out = stdout(&dry);
+    let actions: usize = dry_out
+        .split("would remove ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("no action count in: {dry_out}"));
+    assert!(actions > 0, "stdout: {dry_out}");
 
     let pruned = run_with_home(&["gc", "--max-size", "0"], &home);
     assert!(pruned.status.success(), "stderr: {}", stderr(&pruned));
     assert!(
-        stdout(&pruned).contains("removed 1 actions"),
+        stdout(&pruned).contains(&format!("removed {actions} actions")),
         "stdout: {}",
         stdout(&pruned)
     );

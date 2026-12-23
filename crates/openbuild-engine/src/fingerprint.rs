@@ -48,6 +48,10 @@ pub(crate) struct UnitFingerprint {
     pub(crate) config_hash: String,
     /// BLAKE3 digest of every source file reported by `rustc`'s `.d` dep-info file.
     pub(crate) inputs: BTreeMap<String, String>,
+    /// Length and modification time of each input, used to skip re-hashing
+    /// files that did not change. Missing entries simply fall back to hashing.
+    #[serde(default)]
+    pub(crate) input_stamps: BTreeMap<String, FileStamp>,
     /// Output artifacts that must still exist on disk.
     pub(crate) artifacts: Vec<String>,
     /// Saved build script output when `unit` is a `BuildScript`.
@@ -56,6 +60,48 @@ pub(crate) struct UnitFingerprint {
     pub(crate) watched_env: BTreeMap<String, Option<String>>,
     /// Watched paths from `rerun-if-changed` (path -> BLAKE3 or directory marker).
     pub(crate) watched_paths: BTreeMap<String, String>,
+}
+
+/// Cheap identity of a file, used to avoid re-hashing unchanged inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FileStamp {
+    /// Length in bytes.
+    pub(crate) len: u64,
+    /// Modification time in nanoseconds since the Unix epoch, when available.
+    pub(crate) modified: Option<u64>,
+}
+
+impl FileStamp {
+    /// Reads the stamp of `path`, or `None` when it is not a readable file.
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|duration| u64::try_from(duration.as_nanos()).ok());
+
+        Some(Self {
+            len: metadata.len(),
+            modified,
+        })
+    }
+
+    /// Whether `path` still looks like the file this stamp was taken from.
+    fn matches(&self, path: &Path) -> bool {
+        Self::of(path).as_ref() == Some(self)
+    }
+}
+
+/// Stamps every file in `inputs`.
+pub(crate) fn input_stamps(inputs: &BTreeMap<String, String>) -> BTreeMap<String, FileStamp> {
+    inputs
+        .keys()
+        .filter_map(|path| FileStamp::of(Path::new(path)).map(|stamp| (path.clone(), stamp)))
+        .collect()
 }
 
 /// Serializable mirror of [`BuildScriptOutput`].
@@ -424,7 +470,15 @@ pub(crate) fn is_fresh(
     }
 
     for (path, expected_hash) in &saved.inputs {
-        let Ok(actual_hash) = cache.hash_path(Path::new(path)) else {
+        let file = Path::new(path);
+        if saved
+            .input_stamps
+            .get(path)
+            .is_some_and(|stamp| stamp.matches(file))
+        {
+            continue;
+        }
+        let Ok(actual_hash) = cache.hash_path(file) else {
             return false;
         };
         if &actual_hash != expected_hash {
@@ -453,17 +507,6 @@ pub(crate) fn is_fresh(
     }
 
     true
-}
-
-/// Combines all input hashes of a unit into a single hash for downstream cache invalidation.
-pub(crate) fn combined_fingerprint_hash(fingerprint: &UnitFingerprint) -> String {
-    let mut hasher = Hasher::new();
-    update_str(&mut hasher, &fingerprint.config_hash);
-    for (path, hash) in &fingerprint.inputs {
-        update_str(&mut hasher, path);
-        update_str(&mut hasher, hash);
-    }
-    hasher.finalize().to_hex().to_string()
 }
 
 fn crate_type_tag(crate_type: CrateType) -> &'static str {
@@ -522,6 +565,23 @@ C:\\proj\\src\\main.rs:\n";
     }
 
     #[test]
+    fn stamps_follow_file_changes() {
+        let dir = tempdir().expect("temp dir");
+        let src = dir.path().join("main.rs");
+        fs::write(&src, "fn main() {}").expect("write src");
+
+        let stamp = super::FileStamp::of(&src).expect("stamp");
+        assert!(stamp.matches(&src));
+
+        fs::write(&src, "fn main() { work(); }").expect("modify src");
+        assert!(
+            !stamp.matches(&src),
+            "a rewritten file is not the same input"
+        );
+        assert!(!stamp.matches(&dir.path().join("absent.rs")));
+    }
+
+    #[test]
     fn detects_fresh_and_stale_units() {
         let dir = tempdir().expect("temp dir");
         let src = dir.path().join("main.rs");
@@ -531,13 +591,15 @@ C:\\proj\\src\\main.rs:\n";
         fs::write(&src, "fn main() {}").expect("write src");
         fs::write(&artifact, "binary").expect("write artifact");
 
+        let inputs: BTreeMap<String, String> = [(
+            src.to_string_lossy().into_owned(),
+            hash_path(&src).expect("hash"),
+        )]
+        .into();
         let fp = UnitFingerprint {
             config_hash: "cfg1".to_owned(),
-            inputs: [(
-                src.to_string_lossy().into_owned(),
-                hash_path(&src).expect("hash"),
-            )]
-            .into(),
+            input_stamps: super::input_stamps(&inputs),
+            inputs,
             artifacts: vec![artifact.to_string_lossy().into_owned()],
             script_output: None,
             watched_env: BTreeMap::default(),

@@ -24,13 +24,19 @@ pub(crate) struct ProfileSettings {
 impl ProfileSettings {
     /// Resolves effective settings for `crate_type` under `profile`, applying
     /// manifest `[profile.<name>]` overrides and Cargo-style `build-override`
-    /// defaults for build scripts and proc-macros.
+    /// defaults for build scripts, proc-macros and everything they depend on.
+    ///
+    /// `in_build_graph` must be true for packages reachable from a build
+    /// script or a proc-macro; Cargo builds that whole subgraph with the
+    /// `build-override` profile.
     pub(crate) fn resolve(
         profile: Profile,
         crate_type: CrateType,
         profiles: &BTreeMap<String, ManifestProfile>,
+        in_build_graph: bool,
     ) -> Self {
-        let is_build_override = matches!(crate_type, CrateType::BuildScript | CrateType::ProcMacro);
+        let is_build_override =
+            in_build_graph || matches!(crate_type, CrateType::BuildScript | CrateType::ProcMacro);
 
         let mut settings = match (profile, is_build_override) {
             (Profile::Debug, false) => Self {
@@ -161,9 +167,11 @@ mod tests {
     #[test]
     fn uses_build_override_defaults_for_release_build_scripts() {
         let profiles = BTreeMap::new();
-        let lib = ProfileSettings::resolve(Profile::Release, CrateType::Lib, &profiles);
-        let script = ProfileSettings::resolve(Profile::Release, CrateType::BuildScript, &profiles);
-        let mac = ProfileSettings::resolve(Profile::Release, CrateType::ProcMacro, &profiles);
+        let lib = ProfileSettings::resolve(Profile::Release, CrateType::Lib, &profiles, false);
+        let script =
+            ProfileSettings::resolve(Profile::Release, CrateType::BuildScript, &profiles, false);
+        let mac =
+            ProfileSettings::resolve(Profile::Release, CrateType::ProcMacro, &profiles, false);
 
         assert_eq!(lib.opt_level, "3");
         assert_eq!(script.opt_level, "0");
@@ -173,11 +181,25 @@ mod tests {
     }
 
     #[test]
+    fn applies_build_override_to_the_build_graph() {
+        let profiles = BTreeMap::new();
+        let dep = ProfileSettings::resolve(Profile::Debug, CrateType::Lib, &profiles, true);
+        let normal = ProfileSettings::resolve(Profile::Debug, CrateType::Lib, &profiles, false);
+
+        assert_eq!(dep.debuginfo, "0");
+        assert!(!dep.incremental);
+        assert_eq!(normal.debuginfo, "2");
+        assert!(normal.incremental);
+    }
+
+    #[test]
     fn enables_incremental_only_for_regular_debug_units() {
         let profiles = BTreeMap::new();
-        assert!(ProfileSettings::resolve(Profile::Debug, CrateType::Bin, &profiles).incremental);
         assert!(
-            !ProfileSettings::resolve(Profile::Debug, CrateType::BuildScript, &profiles)
+            ProfileSettings::resolve(Profile::Debug, CrateType::Bin, &profiles, false).incremental
+        );
+        assert!(
+            !ProfileSettings::resolve(Profile::Debug, CrateType::BuildScript, &profiles, false)
                 .incremental
         );
     }
@@ -205,7 +227,7 @@ mod tests {
             },
         )]);
 
-        let resolved = ProfileSettings::resolve(Profile::Release, CrateType::Bin, &profiles);
+        let resolved = ProfileSettings::resolve(Profile::Release, CrateType::Bin, &profiles, false);
         assert_eq!(resolved.opt_level, "s");
         assert_eq!(resolved.debuginfo, "2");
         assert_eq!(resolved.lto.as_deref(), Some("fat"));

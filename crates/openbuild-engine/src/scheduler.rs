@@ -16,9 +16,9 @@ use openbuild_toolchain::Toolchain;
 use serde::Deserialize;
 
 use crate::fingerprint::{
-    HashCache, SavedBuildScriptOutput, UnitFingerprint, combined_fingerprint_hash,
-    compute_cas_action_key, compute_config_hash, compute_unit_hash, hash_inputs,
-    inputs_confined_to_root, is_fresh, load_fingerprint, pool_checksum_for_root, save_fingerprint,
+    HashCache, SavedBuildScriptOutput, UnitFingerprint, compute_cas_action_key,
+    compute_config_hash, compute_unit_hash, hash_inputs, input_stamps, inputs_confined_to_root,
+    is_fresh, load_fingerprint, pool_checksum_for_root, save_fingerprint,
     snapshot_build_script_watches,
 };
 use crate::profile::ProfileSettings;
@@ -72,7 +72,6 @@ enum WorkerEvent {
 struct UnitOutcome {
     artifact: Option<PathBuf>,
     meta_artifact: Option<PathBuf>,
-    fingerprint: UnitFingerprint,
     script_output: Option<BuildScriptOutput>,
     rebuilt: bool,
 }
@@ -151,8 +150,6 @@ pub(crate) fn execute_plan(
     let mut meta_paths: Vec<Option<PathBuf>> = vec![None; count];
     let mut link_artifacts: Vec<Option<PathBuf>> = vec![None; count];
     let mut rebuilt_flags = vec![false; count];
-    let mut config_hashes: Vec<Option<String>> = vec![None; count];
-    let mut combined_hashes: Vec<Option<String>> = vec![None; count];
     let mut script_outputs: BTreeMap<PackageKey, BuildScriptOutput> = BTreeMap::new();
     let mut cached_count = 0usize;
     let mut compiled_count = 0usize;
@@ -193,19 +190,27 @@ pub(crate) fn execute_plan(
                     .chain(meta.linked_script_deps.iter())
                     .any(|&dep| rebuilt_flags[dep]);
 
+                // A dependency that is still running is guaranteed to be
+                // rebuilt, so freshness can only be checked once every
+                // dependency is Done.
                 let dep_hashes_ready = meta
                     .direct_deps
                     .iter()
                     .chain(meta.build_script_dep.iter())
                     .chain(meta.linked_script_deps.iter())
-                    .all(|&dep| combined_hashes[dep].is_some());
+                    .all(|&dep| states[dep] == UnitState::Done);
 
+                // Dependency unit hashes are stable across runs (they only
+                // depend on the plan), unlike hashes of compiled inputs, which
+                // are not known yet while a dependency is still pipelining.
+                // Rebuilt dependencies are handled separately through
+                // `any_dep_rebuilt`.
                 let dep_config_hashes: Vec<String> = meta
                     .direct_deps
                     .iter()
                     .chain(meta.build_script_dep.iter())
                     .chain(meta.linked_script_deps.iter())
-                    .filter_map(|&dep| combined_hashes[dep].clone())
+                    .map(|&dep| metas[dep].unit_hash.clone())
                     .collect();
 
                 let script_output = if unit.crate_type == CrateType::BuildScript {
@@ -228,13 +233,10 @@ pub(crate) fn execute_plan(
                                 index,
                                 unit,
                                 meta,
-                                config_hash,
                                 saved,
                                 &mut states,
                                 &mut cached_count,
                                 &mut rebuilt_flags,
-                                &mut config_hashes,
-                                &mut combined_hashes,
                                 &mut link_artifacts,
                                 &mut meta_paths,
                                 &mut script_outputs,
@@ -273,9 +275,11 @@ pub(crate) fn execute_plan(
                                     artifacts.push(meta_str);
                                 }
                             }
+                            let stamps = input_stamps(&inputs);
                             let saved = UnitFingerprint {
                                 config_hash: config_hash.clone(),
                                 inputs,
+                                input_stamps: stamps,
                                 artifacts,
                                 script_output: None,
                                 watched_env: BTreeMap::default(),
@@ -286,13 +290,10 @@ pub(crate) fn execute_plan(
                                 index,
                                 unit,
                                 meta,
-                                config_hash,
                                 saved,
                                 &mut states,
                                 &mut cached_count,
                                 &mut rebuilt_flags,
-                                &mut config_hashes,
-                                &mut combined_hashes,
                                 &mut link_artifacts,
                                 &mut meta_paths,
                                 &mut script_outputs,
@@ -437,8 +438,6 @@ pub(crate) fn execute_plan(
                     if let Some(script_output) = outcome.script_output {
                         script_outputs.insert(plan.units[index].package.clone(), script_output);
                     }
-                    config_hashes[index] = Some(outcome.fingerprint.config_hash.clone());
-                    combined_hashes[index] = Some(combined_fingerprint_hash(&outcome.fingerprint));
                     enqueue_dependents(
                         index,
                         &plan.units,
@@ -464,13 +463,10 @@ fn mark_cached(
     index: usize,
     unit: &Unit,
     meta: &UnitMeta,
-    config_hash: String,
     saved: UnitFingerprint,
     states: &mut [UnitState],
     cached_count: &mut usize,
     rebuilt_flags: &mut [bool],
-    config_hashes: &mut [Option<String>],
-    combined_hashes: &mut [Option<String>],
     link_artifacts: &mut [Option<PathBuf>],
     meta_paths: &mut [Option<PathBuf>],
     script_outputs: &mut BTreeMap<PackageKey, BuildScriptOutput>,
@@ -478,8 +474,6 @@ fn mark_cached(
     states[index] = UnitState::Done;
     *cached_count += 1;
     rebuilt_flags[index] = false;
-    config_hashes[index] = Some(config_hash);
-    combined_hashes[index] = Some(combined_fingerprint_hash(&saved));
     if let Some(first_artifact) = saved.artifacts.first() {
         link_artifacts[index] = Some(PathBuf::from(first_artifact));
     }
@@ -559,6 +553,7 @@ fn build_unit_metas(
             plan.profile,
             unit.crate_type,
             &plan.profiles,
+            plan.full_build.contains(&unit.package),
         ));
 
         let mut deps = Vec::new();
@@ -1034,8 +1029,17 @@ fn run_unit_job(
         if let Some(cgu) = meta.profile_settings.codegen_units {
             command.arg("-C").arg(format!("codegen-units={cgu}"));
         }
+        let lto_enabled = meta
+            .profile_settings
+            .lto
+            .as_deref()
+            .is_some_and(|lto| !matches!(lto, "off" | "false" | "no"));
         if let Some(lto) = &meta.profile_settings.lto {
             command.arg("-C").arg(format!("lto={lto}"));
+        }
+        if !lto_enabled {
+            // Bitcode is only needed for LTO; skipping it speeds up codegen.
+            command.arg("-C").arg("embed-bitcode=no");
         }
         if meta.is_local && meta.profile_settings.incremental && meta.mode == BuildMode::Build {
             std::fs::create_dir_all(job.incremental_dir).map_err(|source| BuildError::Io {
@@ -1225,6 +1229,7 @@ fn run_unit_job(
 
     let fingerprint = UnitFingerprint {
         config_hash: job.config_hash.clone(),
+        input_stamps: input_stamps(&inputs),
         inputs,
         artifacts,
         script_output: script_output.as_ref().map(SavedBuildScriptOutput::from),
@@ -1242,7 +1247,6 @@ fn run_unit_job(
     Ok(UnitOutcome {
         artifact: final_artifact,
         meta_artifact: emitted_meta,
-        fingerprint,
         script_output,
         rebuilt: true,
     })

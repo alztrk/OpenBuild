@@ -1,0 +1,13 @@
+[package]
+name = "openbuild-ide"
+description = "IDE and editor integration for OpenBuild."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+openbuild-engine.workspace = true

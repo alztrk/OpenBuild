@@ -1,0 +1,11 @@
+# Fixture: a dependency-free binary crate.
+[package]
+name = "minimal-bin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+
+# Standalone workspace so this fixture never joins the OpenBuild workspace.
+[workspace]

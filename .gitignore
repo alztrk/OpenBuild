@@ -1,0 +1,13 @@
+# Build output
+target/
+
+# Lockfiles of the standalone fixture projects (generated on demand)
+tests/fixtures/**/Cargo.lock
+
+# Rust backup files
+*.rs.bk
+
+# Editor and OS noise
+.idea/
+.DS_Store
+Thumbs.db

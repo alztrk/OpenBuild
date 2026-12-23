@@ -1,0 +1,13 @@
+[package]
+name = "openbuild-test"
+description = "Test discovery and execution for OpenBuild."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+openbuild-engine.workspace = true

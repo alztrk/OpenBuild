@@ -1,0 +1,18 @@
+# cargo-deny policy. Run with `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["MIT", "Apache-2.0"]
+
+[bans]
+multiple-versions = "warn"
+wildcard = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

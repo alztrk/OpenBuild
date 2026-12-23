@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/openbuild-manifest",
+    "crates/openbuild-pkg",
+    "crates/openbuild-resolve",
+    "crates/openbuild-toolchain",
+    "crates/openbuild-buildscript",
+    "crates/openbuild-cas",
+    "crates/openbuild-engine",
+    "crates/openbuild-test",
+    "crates/openbuild-ide",
+    "crates/openbuild-cli",
+]
+# Fixture projects are standalone workspaces used as test data.
+exclude = ["tests/fixtures"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates. Edges follow the layered architecture documented in
+# ARCHITECTURE.md and must stay acyclic.
+openbuild-manifest = { path = "crates/openbuild-manifest", version = "0.1.0" }
+openbuild-pkg = { path = "crates/openbuild-pkg", version = "0.1.0" }
+openbuild-resolve = { path = "crates/openbuild-resolve", version = "0.1.0" }
+openbuild-toolchain = { path = "crates/openbuild-toolchain", version = "0.1.0" }
+openbuild-buildscript = { path = "crates/openbuild-buildscript", version = "0.1.0" }
+openbuild-cas = { path = "crates/openbuild-cas", version = "0.1.0" }
+openbuild-engine = { path = "crates/openbuild-engine", version = "0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# The project names itself and its tooling a lot in prose.
+doc_markdown = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"

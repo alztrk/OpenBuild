@@ -1,0 +1,14 @@
+[package]
+name = "openbuild-buildscript"
+description = "`build.rs` compilation, execution and output protocol for OpenBuild."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+openbuild-manifest.workspace = true
+openbuild-toolchain.workspace = true

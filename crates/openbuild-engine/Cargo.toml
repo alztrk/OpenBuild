@@ -1,0 +1,18 @@
+[package]
+name = "openbuild-engine"
+description = "Build engine orchestration for OpenBuild."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+openbuild-buildscript.workspace = true
+openbuild-cas.workspace = true
+openbuild-manifest.workspace = true
+openbuild-pkg.workspace = true
+openbuild-resolve.workspace = true
+openbuild-toolchain.workspace = true

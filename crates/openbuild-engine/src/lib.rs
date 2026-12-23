@@ -11,6 +11,7 @@ mod profile;
 mod scheduler;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,7 +20,7 @@ use openbuild_manifest::{
     DependencyKind, DependencySource, Edition, Package, Profile as ManifestProfile, TargetKind,
     Workspace,
 };
-use openbuild_pkg::{PkgConfig, SourcePool};
+use openbuild_pkg::{PkgConfig, SourcePool, sha256_hex};
 use openbuild_resolve::{PackageKey, Platform, Resolution, ResolveError, workspace_packages};
 use openbuild_toolchain::{Toolchain, ToolchainError};
 use thiserror::Error;
@@ -696,29 +697,30 @@ fn load_packages(
         .map(|package| (PackageKey::local(&package), package))
         .collect();
 
-    let registry_keys: Vec<&PackageKey> = resolution
+    let config = PkgConfig::from_env();
+    let mut registry_keys: Vec<&PackageKey> = Vec::new();
+
+    for key in resolution
         .packages
         .keys()
         .filter(|key| key.source.is_some())
-        .collect();
-
-    if registry_keys.is_empty() {
-        return Ok(packages);
-    }
-
-    for key in &registry_keys {
-        if key
-            .source
-            .as_deref()
-            .is_some_and(|source| source.starts_with("git+"))
-        {
+    {
+        let source = key.source.as_deref().unwrap_or_default();
+        if source.starts_with("git+") {
+            packages.insert(key.clone(), load_git_package(key, source, &config.home)?);
+        } else if source.starts_with("registry+") {
+            registry_keys.push(key);
+        } else {
             return Err(BuildError::UnsupportedSource {
                 package: key.to_string(),
             });
         }
     }
 
-    let config = PkgConfig::from_env();
+    if registry_keys.is_empty() {
+        return Ok(packages);
+    }
+
     let pool = SourcePool::new(config.source_pool())?;
     let lockfile = workspace
         .load_lockfile()?
@@ -761,6 +763,79 @@ fn load_packages(
     }
 
     Ok(packages)
+}
+
+/// Loads a Git package from the checkout `openbuild fetch` materialized.
+///
+/// Checkouts live under `<home>/git/checkouts/<sha256 of "url#rev">`; a
+/// checkout can hold a whole repository, so the package is located by name.
+fn load_git_package(key: &PackageKey, source: &str, home: &Path) -> Result<Package, BuildError> {
+    let (url, revision) =
+        split_git_source(source).ok_or_else(|| BuildError::UnsupportedSource {
+            package: key.to_string(),
+        })?;
+    let checkout = home
+        .join("git")
+        .join("checkouts")
+        .join(sha256_hex(format!("{url}#{revision}").as_bytes()));
+
+    if !checkout.is_dir() {
+        return Err(BuildError::MissingSource {
+            package: key.to_string(),
+            pool: checkout,
+        });
+    }
+
+    find_package(&checkout, &key.name)?.ok_or_else(|| BuildError::MissingSource {
+        package: key.to_string(),
+        pool: checkout,
+    })
+}
+
+/// Splits a lockfile Git source (`git+URL?branch=x#rev`) into URL and revision.
+fn split_git_source(source: &str) -> Option<(String, String)> {
+    let rest = source.strip_prefix("git+")?;
+    let (url, revision) = rest.split_once('#')?;
+    let url = url.split('?').next().unwrap_or(url);
+
+    Some((url.to_owned(), revision.to_owned()))
+}
+
+/// Finds the package named `name` anywhere in a Git checkout.
+fn find_package(root: &Path, name: &str) -> Result<Option<Package>, BuildError> {
+    let mut queue = vec![root.to_path_buf()];
+
+    while let Some(directory) = queue.pop() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&directory)
+            .map_err(|source| BuildError::Io {
+                path: directory.clone(),
+                source,
+            })?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+
+        if entries
+            .iter()
+            .any(|path| path.file_name().is_some_and(|file| file == "Cargo.toml"))
+        {
+            if let Ok(package) = openbuild_manifest::load_package(&directory) {
+                if package.name == name {
+                    return Ok(Some(package));
+                }
+            }
+        }
+
+        for path in entries {
+            let file_name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+            if path.is_dir() && !matches!(file_name, "target" | ".git") {
+                queue.push(path);
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 /// Feature names enabled for registry packages, respecting `default-features = false`.
@@ -1149,12 +1224,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_git_packages() {
+    fn rejects_unknown_package_sources() {
         let workspace = workspace(vec![package("app")]);
         let key = PackageKey {
-            name: "gitdep".to_owned(),
+            name: "svndep".to_owned(),
             version: Some(Version::new(1, 0, 0)),
-            source: Some("git+https://example.com/demo.git#abc".to_owned()),
+            source: Some("svn+https://example.com/demo".to_owned()),
         };
         let resolution = Resolution {
             packages: BTreeMap::from([(key, ResolvedPackage::default())]),
@@ -1162,8 +1237,60 @@ mod tests {
         };
 
         let error = BuildPlan::new(&workspace, &resolution, Profile::Debug, "target", &host())
-            .expect_err("git sources are not supported");
-        assert!(error.to_string().contains("Git packages"));
+            .expect_err("unknown sources are rejected");
+        assert!(error.to_string().contains("cannot be built"));
+    }
+
+    #[test]
+    fn loads_git_packages_from_fetch_checkouts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = "https://example.com/demo.git";
+        let revision = "abc123";
+        let checkout = dir
+            .path()
+            .join("git")
+            .join("checkouts")
+            .join(openbuild_pkg::sha256_hex(
+                format!("{url}#{revision}").as_bytes(),
+            ));
+        let member = checkout.join("crates").join("gitdep");
+        std::fs::create_dir_all(member.join("src")).expect("member dir");
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]
+name = \"gitdep\"
+version = \"1.0.0\"
+edition = \"2021\"
+",
+        )
+        .expect("manifest");
+        std::fs::write(member.join("src/lib.rs"), "").expect("source");
+
+        let key = PackageKey {
+            name: "gitdep".to_owned(),
+            version: Some(Version::new(1, 0, 0)),
+            source: Some(format!("git+{url}?branch=main#{revision}")),
+        };
+        let package =
+            super::load_git_package(&key, key.source.as_deref().unwrap_or(""), dir.path())
+                .expect("loads the checkout");
+
+        assert_eq!(package.name, "gitdep");
+        assert_eq!(package.root, member);
+    }
+
+    #[test]
+    fn reports_missing_git_checkouts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let key = PackageKey {
+            name: "gitdep".to_owned(),
+            version: Some(Version::new(1, 0, 0)),
+            source: Some("git+https://example.com/demo.git#abc".to_owned()),
+        };
+
+        let error = super::load_git_package(&key, key.source.as_deref().unwrap_or(""), dir.path())
+            .expect_err("checkout does not exist");
+        assert!(error.to_string().contains("openbuild fetch"));
     }
 
     #[test]

@@ -50,10 +50,7 @@ impl Workspace {
     }
 
     fn load_root(root_manifest: &Path) -> Result<Self, ManifestError> {
-        let root = root_manifest
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
+        let root = workspace_root_of(root_manifest);
         let value = read_manifest(root_manifest)?;
 
         let workspace_table = optional_table(&value, "workspace", root_manifest)?;
@@ -269,6 +266,18 @@ fn read_manifest(path: &Path) -> Result<Map<String, Value>, ManifestError> {
 }
 
 /// Walks up from `manifest_path` to find the workspace root manifest.
+/// Directory containing `manifest_path`.
+///
+/// `Path::parent` returns an empty path for a bare file name such as
+/// `Cargo.toml`; the current directory is the correct root in that case.
+fn workspace_root_of(manifest_path: &Path) -> PathBuf {
+    manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
 fn find_workspace_root(manifest_path: &Path) -> Result<PathBuf, ManifestError> {
     let value = read_manifest(manifest_path)?;
 
@@ -1043,7 +1052,7 @@ mod tests {
 
     use crate::model::{DependencyKind, DependencySource, Edition, Resolver, TargetKind};
 
-    use super::Workspace;
+    use super::{Workspace, workspace_root_of};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1358,6 +1367,15 @@ proc-macro = true
                 .build_script()
                 .map(|target| target.src_path.as_path()),
             Some(Path::new("build.rs"))
+        );
+    }
+
+    #[test]
+    fn workspace_root_of_a_bare_manifest_is_the_current_dir() {
+        assert_eq!(workspace_root_of(Path::new("Cargo.toml")), Path::new("."));
+        assert_eq!(
+            workspace_root_of(Path::new("crates/demo/Cargo.toml")),
+            Path::new("crates/demo")
         );
     }
 }

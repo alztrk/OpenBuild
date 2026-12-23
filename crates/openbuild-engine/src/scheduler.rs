@@ -158,6 +158,23 @@ pub(crate) fn execute_plan(
         });
     }
 
+    // Drop incremental sessions of crates that are no longer part of the
+    // workspace, keeping recent ones in case another build is still using them.
+    let live_sessions: BTreeSet<String> = plan
+        .units
+        .iter()
+        .zip(&metas)
+        .filter(|(_, meta)| {
+            meta.is_local && meta.profile_settings.incremental && meta.mode == BuildMode::Build
+        })
+        .map(|(unit, _)| unit.crate_name.clone())
+        .collect();
+    prune_incremental(
+        &incremental_dir,
+        &live_sessions,
+        std::time::Duration::from_secs(7 * 24 * 60 * 60),
+    );
+
     let mut states = vec![UnitState::Pending; count];
     let mut meta_paths: Vec<Option<PathBuf>> = vec![None; count];
     let mut link_artifacts: Vec<Option<PathBuf>> = vec![None; count];
@@ -301,7 +318,16 @@ pub(crate) fn execute_plan(
                         let link_path = restored.get("link").cloned();
                         let meta_path = restored.get("meta").cloned();
                         let dep_info_path = restored.get("dep-info").cloned();
-                        if let Some(primary) = link_path.as_ref().or(meta_path.as_ref()) {
+                        // Fail open: a truncated or empty artifact is treated
+                        // as a cache miss and compiled normally.
+                        let usable = link_path.iter().chain(meta_path.iter()).all(|path| {
+                            path.metadata()
+                                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+                        });
+                        let primary = usable
+                            .then(|| link_path.as_ref().or(meta_path.as_ref()))
+                            .flatten();
+                        if let Some(primary) = primary {
                             if unit.crate_type == CrateType::BuildScript {
                                 // The script binary comes from the cache, but
                                 // the script still runs to regenerate OUT_DIR.
@@ -1369,4 +1395,65 @@ fn has_user_linker_override(rustflags: &[String]) -> bool {
     rustflags.iter().any(|flag| {
         flag.starts_with("linker=") || flag.contains("-C linker=") || flag.contains("-fuse-ld=")
     })
+}
+
+/// Removes incremental sessions that no current unit can use.
+///
+/// `rustc` creates one subdirectory per crate inside the shared incremental
+/// directory. Sessions of crates that left the workspace are dead weight, but
+/// recent ones are kept in case another build is still using them.
+fn prune_incremental(directory: &Path, keep: &BTreeSet<String>, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+
+    for entry in entries.filter_map(Result::ok) {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let crate_name = name.split('-').next().unwrap_or(&name);
+        if keep.contains(crate_name) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > max_age);
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::prune_incremental;
+
+    #[test]
+    fn prunes_only_old_unused_incremental_sessions() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join("alive-123")).expect("alive");
+        std::fs::create_dir_all(dir.path().join("gone-456")).expect("gone");
+        std::fs::write(dir.path().join("stray-file"), "").expect("file");
+
+        let keep: BTreeSet<String> = ["alive".to_owned()].into();
+        prune_incremental(dir.path(), &keep, std::time::Duration::ZERO);
+
+        assert!(dir.path().join("alive-123").exists());
+        assert!(!dir.path().join("gone-456").exists());
+        assert!(dir.path().join("stray-file").exists());
+
+        std::fs::create_dir_all(dir.path().join("recent-789")).expect("recent");
+        prune_incremental(dir.path(), &keep, std::time::Duration::from_secs(3600));
+        assert!(
+            dir.path().join("recent-789").exists(),
+            "recent sessions are kept"
+        );
+    }
 }

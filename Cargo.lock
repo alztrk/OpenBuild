@@ -1406,6 +1406,7 @@ dependencies = [
 name = "openbuild-cli"
 version = "0.1.0"
 dependencies = [
+ "openbuild-cas",
  "openbuild-engine",
  "openbuild-manifest",
  "openbuild-pkg",

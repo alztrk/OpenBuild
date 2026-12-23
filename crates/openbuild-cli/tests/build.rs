@@ -922,3 +922,62 @@ fn propagates_links_metadata_to_direct_dependents() {
         stdout(&output)
     );
 }
+
+#[test]
+fn gc_command_prunes_cas_and_supports_dry_run() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = dir.path().join("home");
+    write_pool_crate(
+        &home,
+        CHECKSUM,
+        "gc_dep",
+        "0.1.0",
+        "[package]\nname = \"gc_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        &[("src/lib.rs", "pub fn val() -> u32 { 1 }\n")],
+    );
+
+    let lockfile = format!(
+        "version = 4\n\
+         \n\
+         [[package]]\n\
+         name = \"app\"\n\
+         version = \"0.1.0\"\n\
+         dependencies = [\n\
+         \x20\"gc_dep\",\n\
+         ]\n\
+         \n\
+         [[package]]\n\
+         name = \"gc_dep\"\n\
+         version = \"0.1.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"{CHECKSUM}\"\n"
+    );
+    let project = locked_project(
+        dir.path(),
+        "gc_dep = \"0.1.0\"\n",
+        "fn main() { println!(\"{}\", gc_dep::val()); }\n",
+        &lockfile,
+    );
+
+    let built = run_with_home(
+        &["build", "--manifest-path", &project.to_string_lossy()],
+        &home,
+    );
+    assert!(built.status.success(), "stderr: {}", stderr(&built));
+
+    let dry = run_with_home(&["gc", "--max-size", "0", "--dry-run"], &home);
+    assert!(dry.status.success(), "stderr: {}", stderr(&dry));
+    assert!(
+        stdout(&dry).contains("would remove 1 actions"),
+        "stdout: {}",
+        stdout(&dry)
+    );
+
+    let pruned = run_with_home(&["gc", "--max-size", "0"], &home);
+    assert!(pruned.status.success(), "stderr: {}", stderr(&pruned));
+    assert!(
+        stdout(&pruned).contains("removed 1 actions"),
+        "stdout: {}",
+        stdout(&pruned)
+    );
+}

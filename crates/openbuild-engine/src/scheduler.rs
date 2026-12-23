@@ -1051,6 +1051,20 @@ fn run_unit_job(
             command.arg(flag);
         }
 
+        // Apply the auto-discovered fast linker (`lld-link` / `rust-lld` on
+        // Windows MSVC, `mold` / `ld.lld` on Linux) only when actually linking
+        // and only if the user did not supply a linker override in RUSTFLAGS.
+        if matches!(
+            unit.crate_type,
+            CrateType::Bin | CrateType::BuildScript | CrateType::ProcMacro
+        ) && meta.mode == BuildMode::Build
+            && !has_user_linker_override(job.rustflags)
+        {
+            for arg in toolchain.linker_args() {
+                command.arg(arg);
+            }
+        }
+
         for feature in &unit.features {
             command
                 .arg("--cfg")
@@ -1231,5 +1245,11 @@ fn run_unit_job(
         fingerprint,
         script_output,
         rebuilt: true,
+    })
+}
+
+fn has_user_linker_override(rustflags: &[String]) -> bool {
+    rustflags.iter().any(|flag| {
+        flag.starts_with("linker=") || flag.contains("-C linker=") || flag.contains("-fuse-ld=")
     })
 }

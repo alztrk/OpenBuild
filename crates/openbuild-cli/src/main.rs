@@ -3,6 +3,7 @@
 mod build;
 mod clean;
 mod fetch;
+mod gc;
 mod run;
 mod tree;
 
@@ -21,6 +22,7 @@ Commands:
   check  Type-check the workspace
   run    Compile and run a binary
   clean  Remove build artifacts
+  gc     Prune the global BLAKE3 AC/CAS cache
 
 Options:
   -h, --help     Print help
@@ -44,6 +46,7 @@ fn main() -> ExitCode {
         Some("check") => finish(build::run_check(&args[1..])),
         Some("run") => finish(run::run(&args[1..])),
         Some("clean") => finish(clean::run(&args[1..])),
+        Some("gc") => finish(gc::run(&args[1..])),
         Some(other) => {
             eprintln!("error: unrecognized command `{other}`");
             eprintln!();

@@ -5,11 +5,12 @@
 //! materialization (falling back to copy across volumes), and strict fail-open
 //! lookup semantics. Independent of other `openbuild-*` crates.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -31,6 +32,48 @@ pub enum CasError {
     /// Action cache metadata could not be serialized.
     #[error("CAS metadata serialization error: {0}")]
     Serialize(#[from] serde_json::Error),
+}
+
+/// Policy controlling garbage collection of the global AC/CAS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcPolicy {
+    /// Maximum total bytes of retained blobs (default: 15 GiB).
+    pub max_size_bytes: u64,
+    /// Optional maximum age for action cache entries since last modification.
+    pub max_age: Option<Duration>,
+    /// When `true`, report what would be removed without deleting anything.
+    pub dry_run: bool,
+}
+
+impl Default for GcPolicy {
+    fn default() -> Self {
+        Self {
+            max_size_bytes: 15 * 1024 * 1024 * 1024,
+            max_age: None,
+            dry_run: false,
+        }
+    }
+}
+
+/// Summary of a garbage-collection pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcReport {
+    /// Action cache entries removed (or selected in dry-run mode).
+    pub removed_actions: usize,
+    /// Blob files removed (or selected in dry-run mode).
+    pub removed_blobs: usize,
+    /// Stale temporary files removed (or selected in dry-run mode).
+    pub removed_temp_files: usize,
+    /// Total bytes freed (or selected in dry-run mode).
+    pub freed_bytes: u64,
+    /// Total bytes still retained across live blobs.
+    pub retained_bytes: u64,
+}
+
+struct AcRecord {
+    path: PathBuf,
+    modified: SystemTime,
+    hashes: Vec<String>,
 }
 
 /// An action cache entry mapping logical output names to BLAKE3 blob hashes.
@@ -257,6 +300,191 @@ impl Cas {
 
         Ok(Some(restored))
     }
+
+    /// Garbage-collects stale action cache entries, orphan blobs, and leftover
+    /// temporary files according to `policy`.
+    pub fn gc(&self, policy: GcPolicy) -> Result<GcReport, CasError> {
+        let now = SystemTime::now();
+        let mut report = GcReport::default();
+
+        let (blob_sizes, blob_paths) =
+            scan_blobs(&self.root.join("cas"), now, policy.dry_run, &mut report);
+
+        // Scan AC entries and remove corrupt, expired, or dangling ones first.
+        let mut live_actions: Vec<AcRecord> = Vec::new();
+        let ac_dir = self.root.join("ac");
+        if ac_dir.is_dir() {
+            for file in walk_files(&ac_dir) {
+                let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with(".tmp-") {
+                    maybe_remove_temp(&file, now, policy.dry_run, &mut report);
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&file) else {
+                    continue;
+                };
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                let expired = policy.max_age.is_some_and(|max_age| {
+                    now.duration_since(modified).unwrap_or_default() > max_age
+                });
+
+                let entry = fs::read(&file)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<ActionEntry>(&bytes).ok());
+
+                let Some(entry) = entry else {
+                    remove_action_file(&file, meta.len(), policy.dry_run, &mut report);
+                    continue;
+                };
+
+                let all_present = !entry.outputs.is_empty()
+                    && entry
+                        .outputs
+                        .values()
+                        .all(|output| blob_sizes.contains_key(&output.hash));
+
+                if expired || !all_present {
+                    remove_action_file(&file, meta.len(), policy.dry_run, &mut report);
+                    continue;
+                }
+
+                let hashes: Vec<String> = entry
+                    .outputs
+                    .values()
+                    .map(|output| output.hash.clone())
+                    .collect();
+                live_actions.push(AcRecord {
+                    path: file,
+                    modified,
+                    hashes,
+                });
+            }
+        }
+
+        // 3. Enforce max_size_bytes by evicting oldest AC entries first.
+        live_actions.sort_by_key(|record| record.modified);
+        let mut ref_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut referenced_bytes = 0u64;
+        for record in &live_actions {
+            for hash in &record.hashes {
+                let count = ref_counts.entry(hash.clone()).or_default();
+                if *count == 0 {
+                    referenced_bytes =
+                        referenced_bytes.saturating_add(blob_sizes.get(hash).copied().unwrap_or(0));
+                }
+                *count += 1;
+            }
+        }
+
+        for record in &live_actions {
+            if referenced_bytes <= policy.max_size_bytes {
+                break;
+            }
+            let size = fs::metadata(&record.path).map_or(0, |meta| meta.len());
+            remove_action_file(&record.path, size, policy.dry_run, &mut report);
+            for hash in &record.hashes {
+                if let Some(count) = ref_counts.get_mut(hash) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        referenced_bytes = referenced_bytes
+                            .saturating_sub(blob_sizes.get(hash).copied().unwrap_or(0));
+                    }
+                }
+            }
+        }
+
+        // 4. Delete unreferenced (orphan) blobs.
+        let retained: BTreeSet<&str> = ref_counts
+            .iter()
+            .filter(|&(_, &count)| count > 0)
+            .map(|(hash, _)| hash.as_str())
+            .collect();
+
+        for (hash, path) in &blob_paths {
+            let size = blob_sizes.get(hash).copied().unwrap_or(0);
+            if retained.contains(hash.as_str()) {
+                report.retained_bytes = report.retained_bytes.saturating_add(size);
+            } else {
+                if !policy.dry_run {
+                    let _ = fs::remove_file(path);
+                }
+                report.removed_blobs += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(size);
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+fn scan_blobs(
+    cas_dir: &Path,
+    now: SystemTime,
+    dry_run: bool,
+    report: &mut GcReport,
+) -> (BTreeMap<String, u64>, BTreeMap<String, PathBuf>) {
+    let mut blob_sizes = BTreeMap::new();
+    let mut blob_paths = BTreeMap::new();
+    if cas_dir.is_dir() {
+        for file in walk_files(cas_dir) {
+            let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with(".tmp-") {
+                maybe_remove_temp(&file, now, dry_run, report);
+                continue;
+            }
+            let size = fs::metadata(&file).map_or(0, |meta| meta.len());
+            blob_sizes.insert(name.to_owned(), size);
+            blob_paths.insert(name.to_owned(), file);
+        }
+    }
+    (blob_sizes, blob_paths)
+}
+
+fn walk_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if let Ok(file_type) = entry.file_type() {
+                if file_type.is_dir() {
+                    stack.push(path);
+                } else if file_type.is_file() {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    files
+}
+
+fn maybe_remove_temp(path: &Path, now: SystemTime, dry_run: bool, report: &mut GcReport) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    if now.duration_since(modified).unwrap_or_default() > Duration::from_secs(3600) {
+        if !dry_run {
+            let _ = fs::remove_file(path);
+        }
+        report.removed_temp_files += 1;
+        report.freed_bytes = report.freed_bytes.saturating_add(meta.len());
+    }
+}
+
+fn remove_action_file(path: &Path, size: u64, dry_run: bool, report: &mut GcReport) {
+    if !dry_run {
+        let _ = fs::remove_file(path);
+    }
+    report.removed_actions += 1;
+    report.freed_bytes = report.freed_bytes.saturating_add(size);
 }
 
 fn shard_prefix(hex: &str) -> &str {
@@ -364,5 +592,57 @@ mod tests {
         fs::write(&path, b"{not json").expect("write corrupt");
 
         assert!(cas.lookup_action(&key).is_none());
+    }
+
+    #[test]
+    fn gc_removes_orphans_and_respects_size_budget_and_dry_run() {
+        let dir = tempdir().expect("temp dir");
+        let cas = Cas::new(dir.path().join("cas-root"));
+
+        let first = dir.path().join("first.rlib");
+        let second = dir.path().join("second.rlib");
+        fs::write(&first, vec![b'a'; 100]).expect("write first");
+        fs::write(&second, vec![b'b'; 120]).expect("write second");
+
+        let key1 = hash_bytes(b"action-1");
+        let key2 = hash_bytes(b"action-2");
+        cas.put_action(&key1, &[("link", &first)]).expect("put 1");
+        // Ensure distinct mtimes on filesystems with coarse resolution.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        cas.put_action(&key2, &[("link", &second)]).expect("put 2");
+
+        // Store an orphan blob with no AC entry.
+        let orphan = dir.path().join("orphan.bin");
+        fs::write(&orphan, vec![b'z'; 50]).expect("write orphan");
+        let orphan_hash = cas.store_file(&orphan).expect("store orphan");
+
+        let dry = cas
+            .gc(super::GcPolicy {
+                max_size_bytes: 130,
+                max_age: None,
+                dry_run: true,
+            })
+            .expect("dry run");
+        assert_eq!(dry.removed_actions, 1);
+        assert_eq!(dry.removed_blobs, 2);
+        assert_eq!(dry.retained_bytes, 120);
+        assert!(
+            cas.blob_path(&orphan_hash).is_file(),
+            "dry-run deletes nothing"
+        );
+
+        let real = cas
+            .gc(super::GcPolicy {
+                max_size_bytes: 130,
+                max_age: None,
+                dry_run: false,
+            })
+            .expect("gc");
+        assert_eq!(real.removed_actions, 1);
+        assert_eq!(real.removed_blobs, 2);
+        assert_eq!(real.retained_bytes, 120);
+        assert!(cas.lookup_action(&key1).is_none());
+        assert!(cas.lookup_action(&key2).is_some());
+        assert!(!cas.blob_path(&orphan_hash).is_file());
     }
 }

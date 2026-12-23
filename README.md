@@ -8,10 +8,12 @@ compatibility with `Cargo.toml`, `Cargo.lock`, the `CARGO_*` build-script
 environment and the `cargo::` directive protocol, while sharing a
 machine-wide content-addressed cache across projects and Git worktrees.
 
-> Phase 2: `openbuild` currently implements `tree`, `fetch`, `build`, `check`,
-> `run`, and `clean`, including parallel DAG scheduling, `rustc` `.rmeta`
-> pipelining, fingerprint-based skipping, `build.rs` execution, proc-macros,
-> and a lockless source pool. Global cross-worktree AC/CAS (Phase 3) is next.
+> Phase 2 & 3: `openbuild` currently implements `tree`, `fetch`, `build`,
+> `check`, `run`, `clean`, and `gc`, including parallel DAG scheduling,
+> `rustc` `.rmeta` pipelining, fingerprint-based skipping, fast linker
+> auto-discovery (`lld-link` / `rust-lld` / `mold` / `ld.lld`), `build.rs`
+> execution (`links` / `DEP_*`), proc-macros, a lockless source pool, and a
+> global BLAKE3 AC/CAS shared across projects and worktrees.
 
 ## Workspace layout
 

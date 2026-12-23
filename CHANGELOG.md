@@ -43,3 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PubGrub resolution, `package.links` / `DEP_<LINKS>_<KEY>` build script
   metadata propagation, per-build hash memoization, zero-clone scoped worker
   borrows, and adjacency-based ready-queue scheduling.
+- Fast linker auto-discovery (`lld-link` / bundled `rust-lld` on Windows MSVC,
+  `mold` / `ld.lld` on Linux) respecting explicit `RUSTFLAGS` linker overrides,
+  and global AC/CAS garbage collection (`Cas::gc` and `openbuild gc
+  --max-size --max-age --dry-run`).

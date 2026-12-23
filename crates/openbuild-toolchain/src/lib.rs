@@ -50,6 +50,7 @@ pub struct Toolchain {
     host: String,
     sysroot: PathBuf,
     cfg: BTreeMap<String, Vec<String>>,
+    linker_args: Vec<String>,
 }
 
 impl Toolchain {
@@ -98,6 +99,7 @@ impl Toolchain {
         } else {
             direct_rustc(&sysroot).unwrap_or(initial_rustc)
         };
+        let linker_args = discover_fast_linker(&host, &sysroot);
 
         Ok(Self {
             rustc,
@@ -105,6 +107,7 @@ impl Toolchain {
             host,
             sysroot,
             cfg,
+            linker_args,
         })
     }
 
@@ -152,10 +155,23 @@ impl Toolchain {
             .collect()
     }
 
+    /// Recommended `rustc` flags selecting the fastest discovered linker
+    /// (`lld-link` / `rust-lld` on Windows MSVC, `mold` / `ld.lld` on Linux).
+    #[must_use]
+    pub fn linker_args(&self) -> &[String] {
+        &self.linker_args
+    }
+
     /// Stable fingerprint of the toolchain for cache keys.
     #[must_use]
     pub fn fingerprint(&self) -> String {
-        format!("{}|{}|{}", self.version, self.host, self.sysroot.display())
+        format!(
+            "{}|{}|{}|{}",
+            self.version,
+            self.host,
+            self.sysroot.display(),
+            self.linker_args.join(" ")
+        )
     }
 
     /// Parses the toolchain's MSRV-style version as `(major, minor, patch)`.
@@ -174,6 +190,42 @@ fn direct_rustc(sysroot: &Path) -> Option<PathBuf> {
     let exe = if cfg!(windows) { "rustc.exe" } else { "rustc" };
     let candidate = sysroot.join("bin").join(exe);
     candidate.is_file().then_some(candidate)
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    for directory in env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn discover_fast_linker(host: &str, sysroot: &Path) -> Vec<String> {
+    let rustlib_bin = sysroot.join("lib").join("rustlib").join(host).join("bin");
+
+    if host.ends_with("-windows-msvc") {
+        // Prefer Rust's bundled `rust-lld.exe` (version-matched with `rustc`'s
+        // LLVM and invoked cleanly with `-flavor link`). Do not pick
+        // `gcc-ld\lld-link.exe`, which injects the flavor internally and fails
+        // when `rustc` passes `-flavor link`.
+        let bundled = rustlib_bin.join("rust-lld.exe");
+        if bundled.is_file() {
+            return vec!["-C".to_owned(), format!("linker={}", bundled.display())];
+        }
+    } else if host.contains("linux") {
+        if find_in_path("mold").is_some() {
+            return vec!["-C".to_owned(), "link-arg=-fuse-ld=mold".to_owned()];
+        }
+        if find_in_path("ld.lld").is_some() {
+            return vec!["-C".to_owned(), "link-arg=-fuse-ld=lld".to_owned()];
+        }
+    }
+
+    Vec::new()
 }
 
 fn parse_cfg<'a>(lines: impl Iterator<Item = &'a str>) -> BTreeMap<String, Vec<String>> {
@@ -316,5 +368,16 @@ mod tests {
             parsed.get("target_endian").map(Vec::as_slice),
             Some(&["little".to_owned()][..])
         );
+    }
+
+    #[test]
+    fn discovers_fast_linker_when_available() {
+        let toolchain = Toolchain::discover().expect("rustc is installed");
+        if toolchain.host().ends_with("-windows-msvc") {
+            assert!(
+                !toolchain.linker_args().is_empty(),
+                "expected bundled lld-link / rust-lld on Windows MSVC"
+            );
+        }
     }
 }

@@ -2,11 +2,14 @@
 
 mod build;
 mod clean;
+mod doctor;
 mod fetch;
 mod gc;
 mod ide;
+mod init;
 mod metadata;
 mod run;
+mod timings;
 mod tree;
 
 use std::process::ExitCode;
@@ -18,13 +21,16 @@ Reproducible builds, from manifest to artifact.
 Usage: openbuild [COMMAND] [OPTIONS]
 
 Commands:
+  init      Create a new OpenBuild project
   tree      Display the dependency tree
   fetch     Resolve and download dependencies
-  build  Compile the workspace
-  check  Type-check the workspace
-  run    Compile and run a binary
+  build     Compile the workspace
+  check     Type-check the workspace
+  run       Compile and run a binary
   clean     Remove build artifacts
   gc        Prune the global BLAKE3 AC/CAS cache
+  timings   Report prepare, plan and build timings
+  doctor    Print environment and workspace diagnostics
   metadata  Print Cargo-compatible machine-readable metadata
   ide       Editor integration (rust-project.json)
 
@@ -51,6 +57,9 @@ fn main() -> ExitCode {
         Some("run") => finish(run::run(&args[1..])),
         Some("clean") => finish(clean::run(&args[1..])),
         Some("gc") => finish(gc::run(&args[1..])),
+        Some("init") => finish(init::run(&args[1..])),
+        Some("timings") => finish(timings::run(&args[1..])),
+        Some("doctor") => finish(doctor::run(&args[1..])),
         Some("metadata") => finish(metadata::run(&args[1..])),
         Some("ide") => finish(ide::run(&args[1..])),
         Some(other) => {

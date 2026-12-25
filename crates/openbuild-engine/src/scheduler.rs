@@ -197,6 +197,8 @@ pub(crate) fn execute_plan(
     let mut cached_count = 0usize;
     let mut compiled_count = 0usize;
     let mut in_flight = 0usize;
+    let mut unit_started: Vec<Option<std::time::Instant>> = vec![None; count];
+    let mut measured: Vec<Option<u64>> = vec![None; count];
     let mut ready_heap: BinaryHeap<(usize, Reverse<usize>)> = BinaryHeap::new();
     let mut deferred: Vec<usize> = Vec::new();
 
@@ -503,6 +505,7 @@ pub(crate) fn execute_plan(
 
                 states[index] = UnitState::Running;
                 in_flight += 1;
+                unit_started[index] = Some(std::time::Instant::now());
                 if trace_on {
                     eprintln!(
                         "TRACE	start	{}	{}	{}",
@@ -574,6 +577,9 @@ pub(crate) fn execute_plan(
                 WorkerEvent::Finished { index, result } => {
                     in_flight -= 1;
                     let outcome = (*result)?;
+                    measured[index] = unit_started[index].take().map(|started| {
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+                    });
                     if trace_on {
                         eprintln!(
                             "TRACE	end	{}	{}	{}	{}",
@@ -620,6 +626,7 @@ pub(crate) fn execute_plan(
         }
     })?;
 
+    save_durations(&fp_dir, &metas, &measured);
     if std::env::var_os("OPENBUILD_TRACE").is_some() {
         eprintln!("[trace] scheduler: {:?}", trace_started.elapsed());
     }
@@ -971,28 +978,10 @@ fn build_unit_metas(
         }
     }
 
-    let mut priority = vec![1usize; count];
-    for index in (0..count).rev() {
-        let max_child = dependents[index]
-            .iter()
-            .map(|&child| priority[child])
-            .max()
-            .unwrap_or(0);
-        let role_bonus = usize::from(matches!(
-            plan.units[index].crate_type,
-            CrateType::BuildScript | CrateType::ProcMacro
-        ));
-        priority[index] = 1 + max_child + role_bonus;
-    }
-
     let mut unit_hashes: Vec<String> = Vec::with_capacity(count);
-    let mut source_ids: BTreeMap<PackageKey, String> = BTreeMap::new();
-    let mut metas = Vec::with_capacity(count);
-
     for index in 0..count {
         let unit = &plan.units[index];
-        let effective_mode = unit_modes[index];
-        let mode_tag = match effective_mode {
+        let mode_tag = match unit_modes[index] {
             BuildMode::Build => "build",
             BuildMode::Check => "check",
         };
@@ -1011,7 +1000,49 @@ fn build_unit_metas(
             &dep_hashes,
             mode_tag,
         );
-        unit_hashes.push(unit_hash.clone());
+        unit_hashes.push(unit_hash);
+    }
+
+    // Schedule order: bottom-level of a critical-path heuristic, weighted by
+    // the duration each unit took on earlier builds (persisted in
+    // `durations.json` next to the fingerprints). Units without history fall
+    // back to a source-size estimate so big generated crates are not starved
+    // behind alphabetically earlier small ones on a cold build.
+    let durations = load_durations(fp_dir);
+    let mut size_cache: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    let mut weights: Vec<u64> = Vec::with_capacity(count);
+    for (index, unit) in plan.units.iter().enumerate() {
+        let weight = if let Some(&ms) = durations.get(&unit_hashes[index]) {
+            ms / 1000 + 1
+        } else {
+            let bytes = *size_cache
+                .entry(unit.package_root.clone())
+                .or_insert_with(|| rs_source_bytes(&unit.package_root));
+            1 + bytes / 100_000
+        };
+        weights.push(weight);
+    }
+    let mut priority = vec![1u64; count];
+    for index in (0..count).rev() {
+        let max_child = dependents[index]
+            .iter()
+            .map(|&child| priority[child])
+            .max()
+            .unwrap_or(0);
+        let role_bonus = u64::from(matches!(
+            plan.units[index].crate_type,
+            CrateType::BuildScript | CrateType::ProcMacro
+        ));
+        priority[index] = weights[index] + max_child + role_bonus;
+    }
+
+    let mut source_ids: BTreeMap<PackageKey, String> = BTreeMap::new();
+    let mut metas = Vec::with_capacity(count);
+
+    for index in 0..count {
+        let unit = &plan.units[index];
+        let effective_mode = unit_modes[index];
+        let unit_hash = unit_hashes[index].clone();
 
         let is_local = unit.package.source.is_none();
         let cas_eligible = effective_mode == BuildMode::Build
@@ -1060,7 +1091,7 @@ fn build_unit_metas(
             linked_script_deps: linked_script_deps_all[index].clone(),
             transitive_lib_deps: transitive_lib_deps_all[index].clone(),
             dependents: dependents[index].clone(),
-            priority: priority[index],
+            priority: usize::try_from(priority[index]).unwrap_or(usize::MAX),
             deps_dir: deps_dir.to_path_buf(),
             fingerprint_path,
             dep_info_path,
@@ -1069,6 +1100,84 @@ fn build_unit_metas(
     }
 
     Ok(metas)
+}
+
+/// Path of the persisted per-unit duration table (unit hash -> milliseconds).
+fn durations_path(fp_dir: &Path) -> PathBuf {
+    fp_dir.join("durations.json")
+}
+
+/// Loads measured unit durations; corrupt or missing data yields an empty map.
+fn load_durations(fp_dir: &Path) -> BTreeMap<String, u64> {
+    std::fs::read(durations_path(fp_dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Persists the durations measured in this run together with the previous
+/// values of units that were not rebuilt, keeping only units in `metas`.
+fn save_durations(fp_dir: &Path, metas: &[UnitMeta], measured: &[Option<u64>]) {
+    let mut durations = load_durations(fp_dir);
+    let mut next = BTreeMap::new();
+    for (meta, ms) in metas.iter().zip(measured) {
+        if let Some(ms) = ms {
+            durations.insert(meta.unit_hash.clone(), *ms);
+        }
+        if let Some(ms) = durations.get(&meta.unit_hash) {
+            next.insert(meta.unit_hash.clone(), *ms);
+        }
+    }
+    let path = durations_path(fp_dir);
+    let temp = fp_dir.join(format!("durations.json.tmp.{}", std::process::id()));
+    if let Ok(encoded) = serde_json::to_vec(&next)
+        && std::fs::write(&temp, encoded).is_ok()
+    {
+        let _ = std::fs::rename(&temp, &path);
+    }
+}
+
+/// Approximate compile cost of a unit's package on a cold build: the number
+/// of `.rs` bytes under `src/` (or the package root when there is no `src/`).
+fn rs_source_bytes(package_root: &Path) -> u64 {
+    fn walk(dir: &Path, depth: u32, total: &mut u64) {
+        if depth > 16 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                let name = entry.file_name();
+                if name == "target"
+                    || name == ".git"
+                    || name == "tests"
+                    || name == "examples"
+                    || name == "benches"
+                {
+                    continue;
+                }
+                walk(&path, depth + 1, total);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                *total += metadata.len();
+            }
+        }
+    }
+
+    let src = package_root.join("src");
+    let root = if src.is_dir() {
+        src
+    } else {
+        package_root.to_path_buf()
+    };
+    let mut total = 0;
+    walk(&root, 0, &mut total);
+    total
 }
 
 fn expected_meta_artifact_path(

@@ -80,6 +80,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   OpenTaskbar's `[[bin]] name = "OpenTaskBar" path = "src/main.rs"` no
   longer compiles and links the app crate twice (the duplicate binary unit
   roughly doubled the release LTO tail).
+- Scheduling uses a duration-weighted critical-path priority: each unit is
+  ranked by its expected compile time (the last measured duration, kept in
+  `durations.json` beside the fingerprints) plus the heaviest chain of
+  dependents, falling back to a source-size estimate on cold builds. Heavy
+  crates such as `windows` now start in the first wave instead of waiting
+  behind alphabetically earlier small crates.
 
 ### Added
 

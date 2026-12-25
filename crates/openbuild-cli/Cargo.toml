@@ -20,6 +20,7 @@ openbuild-ide.workspace = true
 openbuild-manifest.workspace = true
 openbuild-pkg.workspace = true
 openbuild-resolve.workspace = true
+openbuild-test.workspace = true
 openbuild-toolchain.workspace = true
 
 serde_json.workspace = true

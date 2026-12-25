@@ -179,6 +179,14 @@ pub(crate) fn compute_unit_hash(
     update_str(&mut hasher, unit.package.source.as_deref().unwrap_or(""));
     update_str(&mut hasher, &unit.crate_name);
     update_str(&mut hasher, crate_type_tag(unit.crate_type));
+    update_str(
+        &mut hasher,
+        if unit.is_proc_macro_source {
+            "proc-macro-source"
+        } else {
+            ""
+        },
+    );
     update_str(&mut hasher, unit.edition.as_str());
     let relative_src = unit
         .src_path
@@ -609,6 +617,7 @@ fn crate_type_tag(crate_type: CrateType) -> &'static str {
         CrateType::ProcMacro => "proc-macro",
         CrateType::Bin => "bin",
         CrateType::BuildScript => "build-script",
+        CrateType::Test => "test",
     }
 }
 

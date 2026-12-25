@@ -23,3 +23,24 @@ repository root. This file tracks the high-level phases and their exit gates.
 - [x] CI for Windows and Linux (fmt, clippy, test)
 - [x] Working `openbuild --help` and `openbuild --version`
 - [x] Fixture projects: `minimal-bin`, `mini-workspace`, `build-script-demo`
+
+## Phase 4 checklist (real-world stress: OpenTaskbar)
+
+- [ ] `openbuild build --release` builds OpenTaskbar (10 members, git deps,
+      `windows`, `gpui`, C sources) without Cargo
+- [ ] Second worktree: warm release and single-file dev builds measured
+      head-to-head against Cargo
+
+## Phase 5 checklist (daily driver, v1.0)
+
+- [x] `openbuild init` (project scaffolding)
+- [x] `openbuild timings` (prepare / plan / build phase report)
+- [x] `openbuild doctor` (workspace, toolchain, resolution, CAS diagnostics)
+- [x] Parallel test runner (`openbuild test`: unit + integration tests,
+      filters, `--no-run`, `-j`, cached test binaries)
+- [ ] `openbuild new`, `add`, `remove`, `update` package-management commands
+- [ ] Doctests (`rustdoc --test`)
+- [ ] `openbuild clippy` / `openbuild fmt` integration
+- [ ] rust-analyzer flycheck (`check --message-format=json`)
+- [x] Global AC/CAS garbage collection (`openbuild gc`)
+- [x] IDE integration (`openbuild ide rust-project`)

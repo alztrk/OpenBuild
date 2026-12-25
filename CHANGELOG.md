@@ -47,3 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mold` / `ld.lld` on Linux) respecting explicit `RUSTFLAGS` linker overrides,
   and global AC/CAS garbage collection (`Cas::gc` and `openbuild gc
   --max-size --max-age --dry-run`).
+- Phase 5 daily-driver CLI: `openbuild init` (new project scaffolding),
+  `openbuild timings` (prepare/plan/build phase report), `openbuild doctor`
+  (workspace, toolchain, resolution and CAS diagnostics) and
+  `openbuild test` — a parallel, process-isolated test runner (nextest model)
+  covering lib/bin unit tests and `tests/*.rs` integration tests, with name
+  filters, `--no-run`, `-j` jobs and fingerprint/CAS-cached test binaries.

@@ -178,6 +178,9 @@ pub enum CrateType {
     Bin,
     /// A compiled `build.rs` that runs before its package.
     BuildScript,
+    /// A test harness executable compiled with `--test` (unit or integration
+    /// test), run by `openbuild test`.
+    Test,
 }
 
 /// A compile-time dependency of a unit.
@@ -218,6 +221,10 @@ pub struct Unit {
     /// scripts). Library artifacts are named deterministically with the unit's
     /// `-C extra-filename=-<hash>` during scheduling.
     pub output: Option<PathBuf>,
+    /// Whether the unit's source is a procedural-macro crate. Test harnesses
+    /// compiled from proc-macro sources need the `proc_macro` extern even
+    /// though they are linked as executables.
+    pub is_proc_macro_source: bool,
 }
 
 /// Outcome of a build or check run.
@@ -466,6 +473,7 @@ impl BuildPlan {
                     dependencies,
                     linked_dependencies,
                     output: Some(output),
+                    is_proc_macro_source: false,
                 });
             }
 
@@ -501,6 +509,7 @@ impl BuildPlan {
                     dependencies,
                     linked_dependencies: Vec::new(),
                     output: None,
+                    is_proc_macro_source: crate_type == CrateType::ProcMacro,
                 });
             }
 
@@ -544,6 +553,7 @@ impl BuildPlan {
                     dependencies,
                     linked_dependencies: Vec::new(),
                     output: Some(bin_dir.join(format!("{}{}", bin.name, EXE_SUFFIX))),
+                    is_proc_macro_source: false,
                 });
             }
         }
@@ -579,6 +589,168 @@ impl BuildPlan {
             .filter(|unit| unit.crate_type == CrateType::Bin)
             .filter_map(|unit| unit.output.clone())
             .collect()
+    }
+
+    /// Paths of the test harness executables this plan produces.
+    ///
+    /// Empty unless [`BuildPlan::with_test_units`] was called first.
+    #[must_use]
+    pub fn test_executables(&self) -> Vec<PathBuf> {
+        self.units
+            .iter()
+            .filter(|unit| unit.crate_type == CrateType::Test)
+            .filter_map(|unit| unit.output.clone())
+            .collect()
+    }
+
+    /// Appends test harness units for every workspace root package.
+    ///
+    /// Mirrors Cargo's test targets: a `--test` compilation of each lib and
+    /// bin target (unit tests) plus one unit per `tests/*.rs` file
+    /// (integration tests). Only workspace roots get test units because only
+    /// their dev-dependencies are resolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a package source is missing, a manifest cannot
+    /// be loaded, or a dependency declaration has no resolved package.
+    #[allow(clippy::too_many_lines)] // one linear pass per root package, kept together for readability
+    pub fn with_test_units(
+        &mut self,
+        workspace: &Workspace,
+        resolution: &Resolution,
+        platform: &Platform,
+    ) -> Result<(), BuildError> {
+        let packages = load_packages(workspace, resolution)?;
+        let deps_dir = self.target_dir.join(self.profile.directory()).join("deps");
+        let mut used_names: BTreeSet<String> = BTreeSet::new();
+
+        for key in &resolution.roots {
+            let Some(package) = packages.get(key) else {
+                continue;
+            };
+            let enabled = resolution
+                .packages
+                .get(key)
+                .map(|resolved| resolved.features.clone())
+                .unwrap_or_default();
+
+            let lib = package
+                .targets
+                .iter()
+                .find(|target| matches!(target.kind, TargetKind::Lib | TargetKind::ProcMacro));
+
+            // Unit tests of the lib target.
+            if let Some(lib) = lib {
+                let dependencies = unit_dependencies(
+                    package,
+                    key,
+                    resolution,
+                    &packages,
+                    &[DependencyKind::Normal],
+                    platform,
+                )?;
+                let output =
+                    test_output_path(&deps_dir, &lib.name.replace('-', "_"), key, &mut used_names);
+                self.units.push(Unit {
+                    package: key.clone(),
+                    crate_name: lib.name.replace('-', "_"),
+                    crate_type: CrateType::Test,
+                    edition: package.edition,
+                    src_path: package.root.join(&lib.src_path),
+                    package_root: package.root.clone(),
+                    links: package.links.clone(),
+                    features: enabled.clone(),
+                    dependencies,
+                    linked_dependencies: Vec::new(),
+                    output: Some(output),
+                    is_proc_macro_source: lib.kind == TargetKind::ProcMacro,
+                });
+            }
+
+            // Unit tests of each bin target.
+            for bin in package
+                .targets
+                .iter()
+                .filter(|target| target.kind == TargetKind::Bin)
+            {
+                let mut dependencies = unit_dependencies(
+                    package,
+                    key,
+                    resolution,
+                    &packages,
+                    &[DependencyKind::Normal],
+                    platform,
+                )?;
+                if let Some(lib) = lib {
+                    dependencies.push(UnitDependency {
+                        extern_name: lib.name.replace('-', "_"),
+                        package: key.clone(),
+                    });
+                    dependencies.sort_by(|left, right| left.extern_name.cmp(&right.extern_name));
+                    dependencies.dedup_by(|left, right| left.extern_name == right.extern_name);
+                }
+                let output =
+                    test_output_path(&deps_dir, &bin.name.replace('-', "_"), key, &mut used_names);
+                self.units.push(Unit {
+                    package: key.clone(),
+                    crate_name: bin.name.replace('-', "_"),
+                    crate_type: CrateType::Test,
+                    edition: package.edition,
+                    src_path: package.root.join(&bin.src_path),
+                    package_root: package.root.clone(),
+                    links: package.links.clone(),
+                    features: enabled.clone(),
+                    dependencies,
+                    linked_dependencies: Vec::new(),
+                    output: Some(output),
+                    is_proc_macro_source: false,
+                });
+            }
+
+            // Integration tests: one harness per `tests/*.rs` file, linked
+            // against the package lib and its dev-dependencies.
+            for test in package
+                .targets
+                .iter()
+                .filter(|target| target.kind == TargetKind::Test)
+            {
+                let mut dependencies = unit_dependencies(
+                    package,
+                    key,
+                    resolution,
+                    &packages,
+                    &[DependencyKind::Normal, DependencyKind::Dev],
+                    platform,
+                )?;
+                if let Some(lib) = lib {
+                    dependencies.push(UnitDependency {
+                        extern_name: lib.name.replace('-', "_"),
+                        package: key.clone(),
+                    });
+                    dependencies.sort_by(|left, right| left.extern_name.cmp(&right.extern_name));
+                    dependencies.dedup_by(|left, right| left.extern_name == right.extern_name);
+                }
+                let crate_name = test.name.replace('-', "_");
+                let output = test_output_path(&deps_dir, &crate_name, key, &mut used_names);
+                self.units.push(Unit {
+                    package: key.clone(),
+                    crate_name,
+                    crate_type: CrateType::Test,
+                    edition: package.edition,
+                    src_path: package.root.join(&test.src_path),
+                    package_root: package.root.clone(),
+                    links: package.links.clone(),
+                    features: enabled.clone(),
+                    dependencies,
+                    linked_dependencies: Vec::new(),
+                    output: Some(output),
+                    is_proc_macro_source: false,
+                });
+            }
+        }
+
+        Ok(())
     }
 
     /// Compiles every unit using the default parallel job count.
@@ -1063,6 +1235,26 @@ fn version_stamp(key: &PackageKey) -> String {
         || "0".to_owned(),
         |version| version.to_string().replace('.', "_"),
     )
+}
+
+/// Deterministic output path of a test harness executable.
+///
+/// Test binaries live in `target/<profile>/deps/<crate>-<version><EXE_SUFFIX>`
+/// like Cargo's `deps` test binaries. Names that would collide (a lib unit
+/// test and an integration test of the same crate) get a numeric suffix.
+fn test_output_path(
+    deps_dir: &Path,
+    crate_name: &str,
+    key: &PackageKey,
+    used_names: &mut BTreeSet<String>,
+) -> PathBuf {
+    let mut name = format!("{}-{}", crate_name, version_stamp(key));
+    let mut counter = 1usize;
+    while !used_names.insert(name.clone()) {
+        counter += 1;
+        name = format!("{}-{}-{}", crate_name, version_stamp(key), counter);
+    }
+    deps_dir.join(format!("{name}{EXE_SUFFIX}"))
 }
 
 /// Packages that must be fully built even when only type-checking.

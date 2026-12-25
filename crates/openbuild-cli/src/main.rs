@@ -9,6 +9,7 @@ mod ide;
 mod init;
 mod metadata;
 mod run;
+mod test;
 mod timings;
 mod tree;
 
@@ -27,6 +28,7 @@ Commands:
   build     Compile the workspace
   check     Type-check the workspace
   run       Compile and run a binary
+  test      Compile and run the test suites
   clean     Remove build artifacts
   gc        Prune the global BLAKE3 AC/CAS cache
   timings   Report prepare, plan and build timings
@@ -55,6 +57,7 @@ fn main() -> ExitCode {
         Some("build") => finish(build::run(&args[1..])),
         Some("check") => finish(build::run_check(&args[1..])),
         Some("run") => finish(run::run(&args[1..])),
+        Some("test") => finish(test::run(&args[1..])),
         Some("clean") => finish(clean::run(&args[1..])),
         Some("gc") => finish(gc::run(&args[1..])),
         Some("init") => finish(init::run(&args[1..])),

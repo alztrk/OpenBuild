@@ -143,6 +143,20 @@ pub fn load_session(
 
 /// Loads the workspace, resolves it and plans the build.
 pub fn prepare(options: &BuildOptions) -> Result<(BuildPlan, Toolchain), String> {
+    prepare_with_tests(options, false)
+}
+
+/// Loads the workspace, resolves it and plans the build including test
+/// harness units for every workspace root (used by `openbuild test`).
+pub fn prepare_tests(options: &BuildOptions) -> Result<(BuildPlan, Toolchain), String> {
+    prepare_with_tests(options, true)
+}
+
+/// Shared implementation of [`prepare`] and [`prepare_tests`].
+fn prepare_with_tests(
+    options: &BuildOptions,
+    tests: bool,
+) -> Result<(BuildPlan, Toolchain), String> {
     let workspace = Workspace::load(&options.manifest_path).map_err(|error| error.to_string())?;
     let platform = match options.target.as_deref() {
         Some(triple) => Platform::from_triple(triple),
@@ -166,7 +180,7 @@ pub fn prepare(options: &BuildOptions) -> Result<(BuildPlan, Toolchain), String>
     } else {
         Profile::Debug
     };
-    let plan = BuildPlan::new(
+    let mut plan = BuildPlan::new(
         &workspace,
         &resolution,
         profile,
@@ -174,6 +188,11 @@ pub fn prepare(options: &BuildOptions) -> Result<(BuildPlan, Toolchain), String>
         &platform,
     )
     .map_err(|error| error.to_string())?;
+
+    if tests {
+        plan.with_test_units(&workspace, &resolution, &platform)
+            .map_err(|error| error.to_string())?;
+    }
 
     Ok((plan, toolchain))
 }

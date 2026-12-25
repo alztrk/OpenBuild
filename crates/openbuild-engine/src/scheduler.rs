@@ -356,30 +356,31 @@ pub(crate) fn execute_plan(
                         } else {
                             // Binary artifacts are restored under a hashed name
                             // in `deps`; move them where the CLI expects them.
-                            let primary = if unit.crate_type == CrateType::Bin {
-                                match &unit.output {
-                                    Some(output) => {
-                                        if let Some(parent) = output.parent() {
-                                            std::fs::create_dir_all(parent).map_err(|source| {
+                            let primary =
+                                if matches!(unit.crate_type, CrateType::Bin | CrateType::Test) {
+                                    match &unit.output {
+                                        Some(output) => {
+                                            if let Some(parent) = output.parent() {
+                                                std::fs::create_dir_all(parent).map_err(
+                                                    |source| BuildError::Io {
+                                                        path: parent.to_path_buf(),
+                                                        source,
+                                                    },
+                                                )?;
+                                            }
+                                            std::fs::rename(primary, output).map_err(|source| {
                                                 BuildError::Io {
-                                                    path: parent.to_path_buf(),
+                                                    path: output.clone(),
                                                     source,
                                                 }
                                             })?;
+                                            output.clone()
                                         }
-                                        std::fs::rename(primary, output).map_err(|source| {
-                                            BuildError::Io {
-                                                path: output.clone(),
-                                                source,
-                                            }
-                                        })?;
-                                        output.clone()
+                                        None => primary.clone(),
                                     }
-                                    None => primary.clone(),
-                                }
-                            } else {
-                                primary.clone()
-                            };
+                                } else {
+                                    primary.clone()
+                                };
                             // A restored dep-info can list paths from another
                             // worktree, so it must not make the local
                             // fingerprint look fresh.
@@ -664,7 +665,7 @@ fn build_unit_metas(
             CrateType::BuildScript => {
                 script_unit_by_pkg.insert(unit.package.clone(), index);
             }
-            CrateType::Bin => {}
+            CrateType::Bin | CrateType::Test => {}
         }
     }
 
@@ -675,7 +676,10 @@ fn build_unit_metas(
     let mut profile_settings_all: Vec<ProfileSettings> = Vec::with_capacity(count);
 
     for unit in &plan.units {
+        // Test harnesses are always fully linked: they are executables even
+        // during `openbuild check`.
         let effective_mode = if unit.crate_type == CrateType::BuildScript
+            || unit.crate_type == CrateType::Test
             || plan.full_build.contains(&unit.package)
         {
             BuildMode::Build
@@ -799,7 +803,11 @@ fn build_unit_metas(
         let cas_eligible = effective_mode == BuildMode::Build
             && matches!(
                 unit.crate_type,
-                CrateType::Lib | CrateType::ProcMacro | CrateType::Bin | CrateType::BuildScript
+                CrateType::Lib
+                    | CrateType::ProcMacro
+                    | CrateType::Bin
+                    | CrateType::BuildScript
+                    | CrateType::Test
             );
         let cas_source_id = if cas_eligible {
             let identity = if let Some(checksum) = pool_checksum_for_root(&unit.package_root) {
@@ -873,7 +881,7 @@ fn expected_meta_artifact_path(
             "{lib_prefix}{}-{unit_hash}.{dll_ext}",
             unit.crate_name
         )),
-        (CrateType::BuildScript, _) | (CrateType::Bin, BuildMode::Build) => unit
+        (CrateType::BuildScript | CrateType::Test, _) | (CrateType::Bin, BuildMode::Build) => unit
             .output
             .clone()
             .unwrap_or_else(|| deps_dir.join(format!("{}-{unit_hash}", unit.crate_name))),
@@ -908,7 +916,7 @@ fn is_ready(
     let needs_full_link = meta.mode == BuildMode::Build
         && matches!(
             unit.crate_type,
-            CrateType::Bin | CrateType::BuildScript | CrateType::ProcMacro
+            CrateType::Bin | CrateType::BuildScript | CrateType::ProcMacro | CrateType::Test
         );
 
     if needs_full_link {
@@ -942,7 +950,7 @@ fn build_extern_paths(
     let needs_full_link = meta.mode == BuildMode::Build
         && matches!(
             unit.crate_type,
-            CrateType::Bin | CrateType::BuildScript | CrateType::ProcMacro
+            CrateType::Bin | CrateType::BuildScript | CrateType::ProcMacro | CrateType::Test
         );
     let mut externs = Vec::with_capacity(unit.dependencies.len());
 
@@ -1009,7 +1017,7 @@ fn collect_transitive_link_flags(
     push_from(&unit.package);
     if matches!(
         unit.crate_type,
-        CrateType::Bin | CrateType::ProcMacro | CrateType::BuildScript
+        CrateType::Bin | CrateType::ProcMacro | CrateType::BuildScript | CrateType::Test
     ) {
         for &dep_index in &meta.transitive_lib_deps {
             push_from(&units[dep_index].package);
@@ -1057,8 +1065,10 @@ fn run_unit_job(
 ) -> Result<UnitOutcome, BuildError> {
     let unit = job.unit;
     let meta = job.meta;
-    let is_binary_output = matches!(unit.crate_type, CrateType::Bin | CrateType::BuildScript)
-        && meta.mode == BuildMode::Build;
+    let is_binary_output = matches!(
+        unit.crate_type,
+        CrateType::Bin | CrateType::BuildScript | CrateType::Test
+    ) && meta.mode == BuildMode::Build;
 
     if let Some(parent) = unit.output.as_deref().and_then(Path::parent) {
         std::fs::create_dir_all(parent).map_err(|source| BuildError::Io {
@@ -1094,7 +1104,7 @@ fn run_unit_job(
             .arg(match unit.crate_type {
                 CrateType::Lib => "lib",
                 CrateType::ProcMacro => "proc-macro",
-                CrateType::Bin | CrateType::BuildScript => "bin",
+                CrateType::Bin | CrateType::BuildScript | CrateType::Test => "bin",
             })
             .arg("-C")
             .arg(format!("metadata={}", meta.unit_hash))
@@ -1155,7 +1165,7 @@ fn run_unit_job(
                     .arg("--out-dir")
                     .arg(&meta.deps_dir);
             }
-            (CrateType::Bin | CrateType::BuildScript, BuildMode::Build) => {
+            (CrateType::Bin | CrateType::BuildScript | CrateType::Test, BuildMode::Build) => {
                 command.arg(format!(
                     "--emit=dep-info={},link",
                     meta.dep_info_path.display()
@@ -1166,8 +1176,12 @@ fn run_unit_job(
             }
         }
 
-        if unit.crate_type == CrateType::ProcMacro {
+        if unit.crate_type == CrateType::ProcMacro || unit.is_proc_macro_source {
             command.arg("--extern").arg("proc_macro");
+        }
+
+        if unit.crate_type == CrateType::Test {
+            command.arg("--test");
         }
 
         command
@@ -1210,7 +1224,7 @@ fn run_unit_job(
         // and only if the user did not supply a linker override in RUSTFLAGS.
         if matches!(
             unit.crate_type,
-            CrateType::Bin | CrateType::BuildScript | CrateType::ProcMacro
+            CrateType::Bin | CrateType::BuildScript | CrateType::ProcMacro | CrateType::Test
         ) && meta.mode == BuildMode::Build
             && !has_user_linker_override(job.rustflags)
         {

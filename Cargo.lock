@@ -1412,6 +1412,7 @@ dependencies = [
  "openbuild-manifest",
  "openbuild-pkg",
  "openbuild-resolve",
+ "openbuild-test",
  "openbuild-toolchain",
  "semver",
  "serde_json",
@@ -1490,9 +1491,6 @@ dependencies = [
 [[package]]
 name = "openbuild-test"
 version = "0.1.0"
-dependencies = [
- "openbuild-engine",
-]
 
 [[package]]
 name = "openbuild-toolchain"

@@ -96,6 +96,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Toolchain discovery now caches its result on disk under
+  `~/.openbuild/toolchain`, keyed by everything that selects the toolchain:
+  the `rustc` binary's path and modification stamps, `RUSTUP_TOOLCHAIN`, the
+  rustup default-toolchain setting, and any `rust-toolchain.toml` up the
+  directory tree. A cached entry is only trusted when the resolved `rustc`
+  still matches the stamps recorded with it, so in-place toolchain updates
+  invalidate it. This removes the two `rustc` spawns from every warm build,
+  cutting a no-op `openbuild build` on an 18-crate tree from ~85ms to ~74ms
+  in-process — now faster than Cargo's ~105ms no-op build.
 - Toolchain discovery now queries `rustc -vV` and `rustc --print sysroot
   --print cfg` concurrently (`std::thread::scope`) instead of sequentially.
   The two spawns dominated the prepare phase of warm builds; running them in

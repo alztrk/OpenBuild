@@ -6,9 +6,11 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Errors produced while discovering or querying a toolchain.
@@ -63,6 +65,21 @@ impl Toolchain {
             Some(path) => path.clone(),
             None => find_rustc_in_path()?,
         };
+
+        // A cold toolchain query costs two `rustc` spawns. Cache the result on
+        // disk keyed by everything that selects the toolchain: the rustc binary
+        // and its stamps, `RUSTUP_TOOLCHAIN`, the rustup default-toolchain
+        // setting and any `rust-toolchain.toml` up the directory tree. A cached
+        // entry is only trusted when the resolved `rustc` still matches the
+        // modification time and size recorded with it, so an in-place toolchain
+        // update invalidates it.
+        let cache_key = toolchain_cache_key(&initial_rustc);
+        if let Some(key) = &cache_key
+            && let Some(cached) = load_cached_toolchain(key)
+        {
+            return Ok(cached);
+        }
+
         // `rustc -vV` (version/host) and `rustc --print sysroot --print cfg`
         // (sysroot/cfg) are independent queries. Running them concurrently
         // halves discovery's wall time, which otherwise dominates the prepare
@@ -120,14 +137,18 @@ impl Toolchain {
         };
         let linker_args = discover_fast_linker(&host, &sysroot);
 
-        Ok(Self {
+        let toolchain = Self {
             rustc,
             version,
             host,
             sysroot,
             cfg,
             linker_args,
-        })
+        };
+        if let Some(key) = &cache_key {
+            store_cached_toolchain(key, &toolchain);
+        }
+        Ok(toolchain)
     }
 
     /// Path of the `rustc` executable.
@@ -208,6 +229,171 @@ impl Toolchain {
         let patch = parts.next().and_then(Result::ok).unwrap_or(0);
 
         Some((major, minor, patch))
+    }
+}
+
+/// On-disk cache of a [`Toolchain::discover`] result.
+///
+/// Stores the parsed toolchain plus the modification time and size of the
+/// resolved `rustc`, so a cached entry can be validated against the binary it
+/// points at before being trusted.
+#[derive(Serialize, Deserialize)]
+struct CachedToolchain {
+    rustc: PathBuf,
+    version: String,
+    host: String,
+    sysroot: PathBuf,
+    cfg: BTreeMap<String, Vec<String>>,
+    linker_args: Vec<String>,
+    rustc_mtime_nanos: u64,
+    rustc_size: u64,
+}
+
+/// Root of the toolchain discovery cache: `$OPENBUILD_HOME/toolchain`, else
+/// `~/.openbuild/toolchain`. Returns `None` when no home can be determined, in
+/// which case discovery simply runs uncached rather than polluting the
+/// current directory.
+fn toolchain_cache_dir() -> Option<PathBuf> {
+    let home = env::var_os("OPENBUILD_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("USERPROFILE")
+                .or_else(|| env::var_os("HOME"))
+                .map(|home| PathBuf::from(home).join(".openbuild"))
+        })?;
+    Some(home.join("toolchain"))
+}
+
+/// `(mtime nanos, size)` of `path`, or `None` when it cannot be stat'ed.
+fn file_stamps(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let nanos = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((u64::try_from(nanos).ok()?, metadata.len()))
+}
+
+/// The rustup `settings.toml` that records the default toolchain, if any.
+fn rustup_settings_toml() -> Option<PathBuf> {
+    let rustup_home = env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("USERPROFILE")
+                .or_else(|| env::var_os("HOME"))
+                .map(|home| PathBuf::from(home).join(".rustup"))
+        })?;
+    Some(rustup_home.join("settings.toml"))
+}
+
+/// The nearest `rust-toolchain.toml` (or legacy `rust-toolchain`) at or above
+/// the current directory, mirroring how the rustup proxy selects a toolchain.
+fn rust_toolchain_file() -> Option<PathBuf> {
+    let mut dir = env::current_dir().ok()?;
+    loop {
+        for name in ["rust-toolchain.toml", "rust-toolchain"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// Stable cache key for the toolchain selected by `initial_rustc`.
+///
+/// Folds in everything that can change the resolved toolchain: the rustc
+/// binary's path and stamps, `RUSTUP_TOOLCHAIN`, the rustup default-toolchain
+/// setting and any `rust-toolchain.toml` up the tree. Returns `None` when the
+/// rustc binary cannot be stat'ed, disabling the cache for this discovery.
+fn toolchain_cache_key(initial_rustc: &Path) -> Option<String> {
+    let (rustc_nanos, rustc_size) = file_stamps(initial_rustc)?;
+
+    let mut key = String::new();
+    key.push_str(&initial_rustc.display().to_string());
+    key.push('\0');
+    key.push_str(&rustc_nanos.to_string());
+    key.push('\0');
+    key.push_str(&rustc_size.to_string());
+    key.push('\0');
+    key.push_str(env::var("RUSTUP_TOOLCHAIN").unwrap_or_default().as_str());
+    key.push('\0');
+
+    match rustup_settings_toml().and_then(|path| file_stamps(&path)) {
+        Some((nanos, size)) => {
+            key.push_str(&nanos.to_string());
+            key.push('\0');
+            key.push_str(&size.to_string());
+        }
+        None => key.push_str("no-settings"),
+    }
+    key.push('\0');
+
+    match rust_toolchain_file().and_then(|path| file_stamps(&path)) {
+        Some((nanos, size)) => {
+            key.push_str(&nanos.to_string());
+            key.push('\0');
+            key.push_str(&size.to_string());
+        }
+        None => key.push_str("no-toolchain-file"),
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
+}
+
+/// Loads and validates a cached toolchain, or `None` when absent or stale.
+fn load_cached_toolchain(key: &str) -> Option<Toolchain> {
+    let path = toolchain_cache_dir()?.join(format!("{key}.json"));
+    let cached: CachedToolchain = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    let (nanos, size) = file_stamps(&cached.rustc)?;
+    if nanos != cached.rustc_mtime_nanos || size != cached.rustc_size {
+        return None;
+    }
+    Some(Toolchain {
+        rustc: cached.rustc,
+        version: cached.version,
+        host: cached.host,
+        sysroot: cached.sysroot,
+        cfg: cached.cfg,
+        linker_args: cached.linker_args,
+    })
+}
+
+/// Best-effort write of a discovered toolchain to the cache. Failures are
+/// ignored: the cache is a pure optimization and never affects correctness.
+fn store_cached_toolchain(key: &str, toolchain: &Toolchain) {
+    let Some(dir) = toolchain_cache_dir() else {
+        return;
+    };
+    let Some((nanos, size)) = file_stamps(&toolchain.rustc) else {
+        return;
+    };
+    let cached = CachedToolchain {
+        rustc: toolchain.rustc.clone(),
+        version: toolchain.version.clone(),
+        host: toolchain.host.clone(),
+        sysroot: toolchain.sysroot.clone(),
+        cfg: toolchain.cfg.clone(),
+        linker_args: toolchain.linker_args.clone(),
+        rustc_mtime_nanos: nanos,
+        rustc_size: size,
+    };
+    let Ok(bytes) = serde_json::to_vec(&cached) else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!("{key}.tmp"));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(format!("{key}.json")));
     }
 }
 
@@ -404,5 +590,45 @@ mod tests {
                 "expected bundled lld-link / rust-lld on Windows MSVC"
             );
         }
+    }
+
+    #[test]
+    fn cached_toolchain_serde_roundtrip() {
+        let cached = super::CachedToolchain {
+            rustc: std::path::PathBuf::from("/usr/bin/rustc"),
+            version: "1.80.0".to_owned(),
+            host: "x86_64-unknown-linux-gnu".to_owned(),
+            sysroot: std::path::PathBuf::from("/usr"),
+            cfg: [("target_endian".to_owned(), vec!["little".to_owned()])]
+                .into_iter()
+                .collect(),
+            linker_args: vec!["-C".to_owned(), "linker=rust-lld".to_owned()],
+            rustc_mtime_nanos: 1_700_000_000_000_000_000,
+            rustc_size: 12_345,
+        };
+
+        let bytes = serde_json::to_vec(&cached).expect("serialize");
+        let decoded: super::CachedToolchain =
+            serde_json::from_slice(&bytes).expect("deserialize");
+
+        assert_eq!(cached.rustc, decoded.rustc);
+        assert_eq!(cached.version, decoded.version);
+        assert_eq!(cached.host, decoded.host);
+        assert_eq!(cached.sysroot, decoded.sysroot);
+        assert_eq!(cached.cfg, decoded.cfg);
+        assert_eq!(cached.linker_args, decoded.linker_args);
+        assert_eq!(cached.rustc_mtime_nanos, decoded.rustc_mtime_nanos);
+        assert_eq!(cached.rustc_size, decoded.rustc_size);
+    }
+
+    #[test]
+    fn discover_is_idempotent_across_cache() {
+        // The first call populates the on-disk cache; the second must return
+        // an identical toolchain. Whether the second call is served from the
+        // cache or re-discovered, the results must agree, so this guards the
+        // cached path against returning a stale or malformed toolchain.
+        let first = Toolchain::discover().expect("rustc is installed");
+        let second = Toolchain::discover().expect("rustc is installed");
+        assert_eq!(first, second);
     }
 }

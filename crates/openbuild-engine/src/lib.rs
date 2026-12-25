@@ -225,6 +225,12 @@ pub struct Unit {
     /// compiled from proc-macro sources need the `proc_macro` extern even
     /// though they are linked as executables.
     pub is_proc_macro_source: bool,
+    /// Whether the unit belongs to the build graph (build scripts, proc
+    /// macros and everything they depend on). Those units use the
+    /// `build-override` profile and are always fully built, even during
+    /// `openbuild check`. A package needed in both graphs earns one unit
+    /// per graph, mirroring Cargo.
+    pub in_build_graph: bool,
 }
 
 /// Outcome of a build or check run.
@@ -242,6 +248,31 @@ impl BuildReport {
     pub fn total(self) -> usize {
         self.compiled + self.cached
     }
+}
+
+/// How compiler diagnostics are reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MessageFormat {
+    /// Human-readable diagnostics on standard error (the default).
+    #[default]
+    Human,
+    /// Cargo-compatible `compiler-message` JSON lines on standard output.
+    ///
+    /// This is the format rust-analyzer's flycheck consumes.
+    Json,
+}
+
+/// Outcome of running the doctests of one library target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctestOutcome {
+    /// Library crate the doctests belong to.
+    pub crate_name: String,
+    /// Whether the doctest harness exited successfully.
+    pub success: bool,
+    /// Captured standard output (the harness report).
+    pub stdout: String,
+    /// Captured standard error (compile diagnostics).
+    pub stderr: String,
 }
 
 /// A resolved build session: the inputs a build plan is made from.
@@ -366,7 +397,8 @@ impl TargetLock {
 #[derive(Debug, Clone)]
 pub struct BuildPlan {
     pub(crate) units: Vec<Unit>,
-    pub(crate) full_build: BTreeSet<PackageKey>,
+    /// Workspace member packages (the roots of the build).
+    pub(crate) roots: BTreeSet<PackageKey>,
     pub(crate) profile: Profile,
     pub(crate) profiles: BTreeMap<String, ManifestProfile>,
     pub(crate) target_dir: PathBuf,
@@ -442,6 +474,28 @@ impl BuildPlan {
             &extra_edges,
             platform,
         )?;
+        // Build-graph packages (build scripts, proc macros and everything
+        // they pull in) use the `build-override` profile. A package that
+        // also serves the target graph needs a second unit compiled under
+        // the normal profile.
+        let build_graph = full_build_set(&packages, resolution);
+        let normal_graph = normal_graph_packages(
+            &packages,
+            resolution,
+            &features,
+            &activated,
+            &extra_edges,
+            platform,
+        )?;
+        // Only workspace members contribute binaries; dependency packages'
+        // `[[bin]]` targets are never built (Cargo builds bins only for the
+        // packages selected on the command line). Synthetic resolutions with
+        // no roots treat every package as a root.
+        let roots: BTreeSet<PackageKey> = if resolution.roots.is_empty() {
+            packages.keys().cloned().collect()
+        } else {
+            resolution.roots.iter().cloned().collect()
+        };
         let bin_dir = target_dir.join(profile.directory());
         let mut units = Vec::new();
 
@@ -508,6 +562,7 @@ impl BuildPlan {
                     linked_dependencies,
                     output: Some(output),
                     is_proc_macro_source: false,
+                    in_build_graph: true,
                 });
             }
 
@@ -532,27 +587,48 @@ impl BuildPlan {
                     &activated_optional,
                     &enabled,
                 )?;
+                // Proc macros are host tools and always belong to the build
+                // graph. Regular libraries are compiled once per graph they
+                // are needed in: the target graph uses the profile as-is,
+                // the build graph uses `build-override` (which clears `lto`,
+                // so that rlib must not be shared with target-graph
+                // dependents).
+                let variants: Vec<bool> = if crate_type == CrateType::ProcMacro {
+                    vec![true]
+                } else {
+                    let needs_normal = normal_graph.contains(key) || !build_graph.contains(key);
+                    let needs_build = build_graph.contains(key);
+                    match (needs_normal, needs_build) {
+                        (true, true) => vec![false, true],
+                        (false, true) => vec![true],
+                        (true | false, false) => vec![false],
+                    }
+                };
 
-                units.push(Unit {
-                    package: key.clone(),
-                    crate_name,
-                    crate_type,
-                    edition: package.edition,
-                    src_path: package.root.join(&lib.src_path),
-                    package_root: package.root.clone(),
-                    links: package.links.clone(),
-                    features: enabled.clone(),
-                    dependencies,
-                    linked_dependencies: Vec::new(),
-                    output: None,
-                    is_proc_macro_source: crate_type == CrateType::ProcMacro,
-                });
+                for in_build_graph in variants {
+                    units.push(Unit {
+                        package: key.clone(),
+                        crate_name: crate_name.clone(),
+                        crate_type,
+                        edition: package.edition,
+                        src_path: package.root.join(&lib.src_path),
+                        package_root: package.root.clone(),
+                        links: package.links.clone(),
+                        features: enabled.clone(),
+                        dependencies: dependencies.clone(),
+                        linked_dependencies: Vec::new(),
+                        output: None,
+                        is_proc_macro_source: crate_type == CrateType::ProcMacro,
+                        in_build_graph,
+                    });
+                }
             }
 
+            let build_bins = roots.contains(key);
             for bin in package
                 .targets
                 .iter()
-                .filter(|target| target.kind == TargetKind::Bin)
+                .filter(|target| build_bins && target.kind == TargetKind::Bin)
             {
                 let crate_name = bin.name.replace('-', "_");
                 let mut dependencies = unit_dependencies(
@@ -592,15 +668,14 @@ impl BuildPlan {
                     linked_dependencies: Vec::new(),
                     output: Some(bin_dir.join(format!("{}{}", bin.name, EXE_SUFFIX))),
                     is_proc_macro_source: false,
+                    in_build_graph: false,
                 });
             }
         }
 
-        let full_build = full_build_set(&packages, resolution);
-
         Ok(Self {
             units,
-            full_build,
+            roots,
             profile,
             profiles: workspace.profiles.clone(),
             target_dir,
@@ -712,6 +787,7 @@ impl BuildPlan {
                     linked_dependencies: Vec::new(),
                     output: Some(output),
                     is_proc_macro_source: lib.kind == TargetKind::ProcMacro,
+                    in_build_graph: false,
                 });
             }
 
@@ -754,6 +830,7 @@ impl BuildPlan {
                     linked_dependencies: Vec::new(),
                     output: Some(output),
                     is_proc_macro_source: false,
+                    in_build_graph: false,
                 });
             }
 
@@ -797,6 +874,7 @@ impl BuildPlan {
                     linked_dependencies: Vec::new(),
                     output: Some(output),
                     is_proc_macro_source: false,
+                    in_build_graph: false,
                 });
             }
         }
@@ -823,7 +901,28 @@ impl BuildPlan {
         toolchain: &Toolchain,
         jobs: usize,
     ) -> Result<BuildReport, BuildError> {
-        scheduler::execute_plan(self, toolchain, BuildMode::Build, jobs)
+        scheduler::execute_plan(
+            self,
+            toolchain,
+            BuildMode::Build,
+            jobs,
+            MessageFormat::Human,
+        )
+    }
+
+    /// Compiles every unit using up to `jobs` concurrent `rustc` invocations,
+    /// reporting diagnostics in `format`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the compiler diagnostics of the first unit that fails.
+    pub fn build_with_format(
+        &self,
+        toolchain: &Toolchain,
+        jobs: usize,
+        format: MessageFormat,
+    ) -> Result<BuildReport, BuildError> {
+        scheduler::execute_plan(self, toolchain, BuildMode::Build, jobs, format)
     }
 
     /// Type-checks every unit, emitting metadata only (like `cargo check`).
@@ -848,7 +947,45 @@ impl BuildPlan {
         toolchain: &Toolchain,
         jobs: usize,
     ) -> Result<BuildReport, BuildError> {
-        scheduler::execute_plan(self, toolchain, BuildMode::Check, jobs)
+        scheduler::execute_plan(
+            self,
+            toolchain,
+            BuildMode::Check,
+            jobs,
+            MessageFormat::Human,
+        )
+    }
+
+    /// Type-checks every unit using up to `jobs` concurrent `rustc`
+    /// invocations, reporting diagnostics in `format`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the compiler diagnostics of the first unit that fails.
+    pub fn check_with_format(
+        &self,
+        toolchain: &Toolchain,
+        jobs: usize,
+        format: MessageFormat,
+    ) -> Result<BuildReport, BuildError> {
+        scheduler::execute_plan(self, toolchain, BuildMode::Check, jobs, format)
+    }
+
+    /// Runs the library doctests of every workspace member via `rustdoc --test`.
+    ///
+    /// Build the plan first (for example with [`BuildPlan::build`]): doctests
+    /// link against the rlibs that build produced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `rustdoc` cannot be started.
+    pub fn run_doctests(
+        &self,
+        toolchain: &Toolchain,
+        filter: Option<&str>,
+        args: &[String],
+    ) -> Result<Vec<DoctestOutcome>, BuildError> {
+        scheduler::run_doctests(self, toolchain, filter, args)
     }
 
     /// Runs an executable produced by this plan and waits for it.
@@ -966,10 +1103,7 @@ impl BuildPlan {
             .env("DEBUG", if release { "false" } else { "true" })
             .env("RUSTC", toolchain.rustc())
             .env("NUM_JOBS", default_jobs().to_string())
-            .env(
-                "CARGO_ENCODED_RUSTFLAGS",
-                rustflags.join("\u{1f}"),
-            );
+            .env("CARGO_ENCODED_RUSTFLAGS", rustflags.join("\u{1f}"));
 
         for (name, value) in toolchain.cargo_cfg_env() {
             command.env(name, value);
@@ -1187,11 +1321,19 @@ fn find_package(root: &Path, name: &str) -> Result<Option<Package>, BuildError> 
 /// entries. The resolver does not expand registry packages' features, so the
 /// engine must do it here and feed the activated optional dependencies into
 /// the unit extern lists.
+#[allow(clippy::type_complexity)] // (enabled features, activated optional deps)
+#[allow(clippy::too_many_lines)] // one fixpoint pass over the feature graph
 fn feature_sets(
     packages: &BTreeMap<PackageKey, Package>,
     resolution: &Resolution,
     platform: &Platform,
-) -> Result<(BTreeMap<PackageKey, BTreeSet<String>>, BTreeMap<PackageKey, BTreeSet<String>>), BuildError> {
+) -> Result<
+    (
+        BTreeMap<PackageKey, BTreeSet<String>>,
+        BTreeMap<PackageKey, BTreeSet<String>>,
+    ),
+    BuildError,
+> {
     let mut enabled: BTreeMap<PackageKey, BTreeSet<String>> = BTreeMap::new();
     let mut activated: BTreeMap<PackageKey, BTreeSet<String>> = BTreeMap::new();
     let mut queue: VecDeque<(PackageKey, String)> = VecDeque::new();
@@ -1272,71 +1414,71 @@ fn feature_sets(
                 continue;
             }
 
-        let Some(package) = packages.get(&package_key) else {
-            continue;
-        };
-        let Some(entries) = package.features.get(&feature) else {
-            // Implicit feature of an optional dependency, e.g. `dev =
-            // ["blobby"]` where `blobby` is only an optional dependency. The
-            // implicit feature pulls the dependency into the extern list;
-            // entries suppressed via `dep:` shortcuts do not get one.
-            if implicit_feature(package, &feature) {
-                activated
-                    .entry(package_key.clone())
-                    .or_default()
-                    .insert(feature.to_owned());
-            }
-            continue;
-        };
+            let Some(package) = packages.get(&package_key) else {
+                continue;
+            };
+            let Some(entries) = package.features.get(&feature) else {
+                // Implicit feature of an optional dependency, e.g. `dev =
+                // ["blobby"]` where `blobby` is only an optional dependency. The
+                // implicit feature pulls the dependency into the extern list;
+                // entries suppressed via `dep:` shortcuts do not get one.
+                if implicit_feature(package, &feature) {
+                    activated
+                        .entry(package_key.clone())
+                        .or_default()
+                        .insert(feature.clone());
+                }
+                continue;
+            };
 
-        for entry in entries {
-            if let Some(dependency) = entry.strip_prefix("dep:") {
-                // `dep:x` links the optional dependency without creating the
-                // implicit `x` feature, so no cfg is enabled for it — but the
-                // dependency itself must be linked into the unit.
-                activated
-                    .entry(package_key.clone())
-                    .or_default()
-                    .insert(dependency.to_owned());
-            } else if let Some((dependency, requested)) = entry.split_once('/') {
-                let (dependency, weak) = dependency
-                    .strip_suffix('?')
-                    .map_or((dependency, false), |name| (name, true));
-
-                let resolved = resolution.packages.get(&package_key).and_then(|resolved| {
-                    resolved
-                        .dependencies
-                        .iter()
-                        .find(|candidate| candidate.name == dependency)
-                        .cloned()
-                });
-
-                let Some(resolved) = resolved else {
-                    continue;
-                };
-
-                if weak {
-                    // Cargo semantics: `dep?/feature` only forwards the feature
-                    // if the optional dependency is already active — being
-                    // declared (and locked) is not enough. gpui's
-                    // `x11 = ["scap?/x11"]` must not drag zed-scap in.
-                    if !is_dep_active(package, &enabled, &activated, &package_key, dependency) {
-                        continue;
-                    }
-                } else {
-                    // Strong feature-on-dep (`dep/feature`) activates the
-                    // dependency itself, not just its feature.
+            for entry in entries {
+                if let Some(dependency) = entry.strip_prefix("dep:") {
+                    // `dep:x` links the optional dependency without creating the
+                    // implicit `x` feature, so no cfg is enabled for it — but the
+                    // dependency itself must be linked into the unit.
                     activated
                         .entry(package_key.clone())
                         .or_default()
                         .insert(dependency.to_owned());
-                }
+                } else if let Some((dependency, requested)) = entry.split_once('/') {
+                    let (dependency, weak) = dependency
+                        .strip_suffix('?')
+                        .map_or((dependency, false), |name| (name, true));
 
-                queue.push_back((resolved, requested.to_owned()));
-            } else {
-                queue.push_back((package_key.clone(), entry.clone()));
+                    let resolved = resolution.packages.get(&package_key).and_then(|resolved| {
+                        resolved
+                            .dependencies
+                            .iter()
+                            .find(|candidate| candidate.name == dependency)
+                            .cloned()
+                    });
+
+                    let Some(resolved) = resolved else {
+                        continue;
+                    };
+
+                    if weak {
+                        // Cargo semantics: `dep?/feature` only forwards the feature
+                        // if the optional dependency is already active — being
+                        // declared (and locked) is not enough. gpui's
+                        // `x11 = ["scap?/x11"]` must not drag zed-scap in.
+                        if !is_dep_active(package, &enabled, &activated, &package_key, dependency) {
+                            continue;
+                        }
+                    } else {
+                        // Strong feature-on-dep (`dep/feature`) activates the
+                        // dependency itself, not just its feature.
+                        activated
+                            .entry(package_key.clone())
+                            .or_default()
+                            .insert(dependency.to_owned());
+                    }
+
+                    queue.push_back((resolved, requested.to_owned()));
+                } else {
+                    queue.push_back((package_key.clone(), entry.clone()));
+                }
             }
-        }
         }
 
         let after_enabled: usize = enabled.values().map(BTreeSet::len).sum();
@@ -1685,6 +1827,7 @@ fn topological_order(
 /// lockfile edge set does not carry them (Cargo omits optional dependencies
 /// from `Cargo.lock` unless they are activated, and the resolver does not
 /// expand registry packages' features).
+#[allow(clippy::too_many_arguments)] // mirrors the unit graph inputs
 fn unit_dependencies(
     package: &Package,
     key: &PackageKey,
@@ -1781,6 +1924,88 @@ fn unit_dependencies(
     dependencies.dedup_by(|left, right| left.extern_name == right.extern_name);
 
     Ok(dependencies)
+}
+
+/// Collects the packages reachable from the workspace roots through the
+/// target graph: normal and dev dependencies, walking the same target- and
+/// feature-filtered edges the units use. Build scripts and proc-macro crates
+/// are host tools, so the walk stops at a proc-macro package instead of
+/// descending into its (build-graph) dependencies.
+///
+/// A package that ends up in both this set and [`full_build_set`] needs two
+/// compilation units: the build-override profile used for the build graph
+/// differs from the target profile (notably `lto`, which decides whether the
+/// rlib embeds LLVM bitcode).
+///
+/// A resolution with no roots (synthetic resolutions) treats every package
+/// as reachable.
+fn normal_graph_packages(
+    packages: &BTreeMap<PackageKey, Package>,
+    resolution: &Resolution,
+    features: &BTreeMap<PackageKey, BTreeSet<String>>,
+    activated: &BTreeMap<PackageKey, BTreeSet<String>>,
+    extra_edges: &BTreeMap<PackageKey, Vec<PackageKey>>,
+    platform: &Platform,
+) -> Result<BTreeSet<PackageKey>, BuildError> {
+    let mut reachable: BTreeSet<PackageKey> = BTreeSet::new();
+    let mut queue: VecDeque<PackageKey> = if resolution.roots.is_empty() {
+        resolution.packages.keys().cloned().collect()
+    } else {
+        resolution.roots.clone().into()
+    };
+
+    while let Some(key) = queue.pop_front() {
+        if !reachable.insert(key.clone()) {
+            continue;
+        }
+        let Some(package) = packages.get(&key) else {
+            continue;
+        };
+        if package
+            .targets
+            .iter()
+            .any(|target| target.kind == TargetKind::ProcMacro)
+        {
+            continue;
+        }
+        let enabled = if key.source.is_none() {
+            resolution
+                .packages
+                .get(&key)
+                .map(|resolved| resolved.features.clone())
+                .unwrap_or_default()
+        } else {
+            features.get(&key).cloned().unwrap_or_default()
+        };
+        let activated_optional = activated.get(&key).cloned().unwrap_or_default();
+        let deps = unit_dependencies(
+            package,
+            &key,
+            resolution,
+            packages,
+            &[DependencyKind::Normal, DependencyKind::Dev],
+            platform,
+            &activated_optional,
+            &enabled,
+        )?;
+        queue.extend(deps.into_iter().map(|dep| dep.package));
+        if let Some(edges) = extra_edges.get(&key) {
+            queue.extend(edges.iter().cloned());
+        }
+        if let Some(resolved) = resolution.packages.get(&key) {
+            for dep in &resolved.dependencies {
+                let declared = package
+                    .dependencies
+                    .iter()
+                    .any(|declaration| dep.name == declaration.package_name());
+                if !declared {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+
+    Ok(reachable)
 }
 
 /// Collects the packages that are applicable to the current build.
@@ -2114,6 +2339,96 @@ edition = \"2021\"
         let full = full_build_set(&packages, &resolution);
         assert!(full.contains(&build_key));
         assert!(!full.contains(&normal_key));
+    }
+
+    #[test]
+    fn compiles_dual_graph_packages_once_per_graph() {
+        use openbuild_manifest::{Dependency, DependencySource};
+
+        let declared = |kind: DependencyKind| Dependency {
+            name: "shared".to_owned(),
+            package: None,
+            source: DependencySource::Path {
+                path: PathBuf::from("../shared"),
+            },
+            kind,
+            target: None,
+            features: Vec::new(),
+            default_features: true,
+            optional: false,
+        };
+
+        let mut shared = package("shared");
+        shared.targets.push(Target {
+            name: "shared".to_owned(),
+            kind: TargetKind::Lib,
+            src_path: PathBuf::from("src/lib.rs"),
+        });
+        shared.targets.push(Target {
+            name: "shared-cli".to_owned(),
+            kind: TargetKind::Bin,
+            src_path: PathBuf::from("src/main.rs"),
+        });
+        let mut app = package("app");
+        app.targets.push(Target {
+            name: "build-script-build".to_owned(),
+            kind: TargetKind::BuildScript,
+            src_path: PathBuf::from("build.rs"),
+        });
+        app.targets.push(Target {
+            name: "app".to_owned(),
+            kind: TargetKind::Bin,
+            src_path: PathBuf::from("src/main.rs"),
+        });
+        app.dependencies.push(declared(DependencyKind::Normal));
+        app.dependencies.push(declared(DependencyKind::Build));
+
+        let workspace = workspace(vec![app.clone(), shared.clone()]);
+        let app_key = PackageKey::local(&app);
+        let shared_key = PackageKey::local(&shared);
+        let resolution = Resolution {
+            packages: BTreeMap::from([
+                (
+                    app_key.clone(),
+                    ResolvedPackage {
+                        dependencies: [shared_key.clone()].into(),
+                        dependency_kinds: BTreeMap::from([(
+                            shared_key.clone(),
+                            BTreeSet::from([DependencyKind::Normal, DependencyKind::Build]),
+                        )]),
+                        ..ResolvedPackage::default()
+                    },
+                ),
+                (shared_key, ResolvedPackage::default()),
+            ]),
+            roots: vec![app_key],
+        };
+
+        let plan = BuildPlan::new(&workspace, &resolution, Profile::Release, "target", &host())
+            .expect("plans");
+        let contexts: Vec<(String, bool)> = plan
+            .units()
+            .iter()
+            .filter(|unit| unit.crate_type == CrateType::Lib)
+            .map(|unit| (unit.crate_name.clone(), unit.in_build_graph))
+            .collect();
+
+        assert_eq!(
+            contexts,
+            [("shared".to_owned(), false), ("shared".to_owned(), true)],
+            "a package needed by both graphs gets a target unit and a build-override unit"
+        );
+        let bins: Vec<String> = plan
+            .units()
+            .iter()
+            .filter(|unit| unit.crate_type == CrateType::Bin)
+            .map(|unit| unit.crate_name.clone())
+            .collect();
+        assert_eq!(
+            bins,
+            ["app"],
+            "only workspace members contribute binaries, not dependency packages"
+        );
     }
 
     #[test]

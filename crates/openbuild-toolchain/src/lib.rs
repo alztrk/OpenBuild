@@ -53,6 +53,7 @@ pub struct Toolchain {
     sysroot: PathBuf,
     cfg: BTreeMap<String, Vec<String>>,
     linker_args: Vec<String>,
+    workspace_wrapper: Option<PathBuf>,
 }
 
 impl Toolchain {
@@ -86,9 +87,8 @@ impl Toolchain {
         // phase of warm builds.
         let (verbose, combined) = std::thread::scope(|scope| {
             let version_handle = scope.spawn(|| run_rustc(&initial_rustc, &["-vV"]));
-            let sysroot_handle = scope.spawn(|| {
-                run_rustc(&initial_rustc, &["--print", "sysroot", "--print", "cfg"])
-            });
+            let sysroot_handle = scope
+                .spawn(|| run_rustc(&initial_rustc, &["--print", "sysroot", "--print", "cfg"]));
             (version_handle.join(), sysroot_handle.join())
         });
         let verbose = verbose.unwrap_or_else(|_| {
@@ -144,6 +144,7 @@ impl Toolchain {
             sysroot,
             cfg,
             linker_args,
+            workspace_wrapper: None,
         };
         if let Some(key) = &cache_key {
             store_cached_toolchain(key, &toolchain);
@@ -160,7 +161,36 @@ impl Toolchain {
     /// Path of the `rustdoc` executable, resolved next to `rustc`.
     #[must_use]
     pub fn rustdoc(&self) -> PathBuf {
-        self.rustc.with_file_name("rustdoc")
+        self.rustc
+            .with_file_name(format!("rustdoc{}", env::consts::EXE_SUFFIX))
+    }
+
+    /// Workspace-only compiler wrapper configured for this toolchain, if any.
+    #[must_use]
+    pub fn workspace_wrapper(&self) -> Option<&Path> {
+        self.workspace_wrapper.as_deref()
+    }
+
+    /// Returns this toolchain with workspace members compiled through
+    /// `wrapper` (like `RUSTC_WORKSPACE_WRAPPER`, used by `openbuild clippy`).
+    #[must_use]
+    pub fn with_workspace_wrapper(mut self, wrapper: impl Into<PathBuf>) -> Self {
+        self.workspace_wrapper = Some(wrapper.into());
+        self
+    }
+
+    /// Path of the `clippy-driver` executable, resolved next to `rustc`.
+    #[must_use]
+    pub fn clippy_driver(&self) -> PathBuf {
+        self.rustc
+            .with_file_name(format!("clippy-driver{}", env::consts::EXE_SUFFIX))
+    }
+
+    /// Path of the `rustfmt` executable, resolved next to `rustc`.
+    #[must_use]
+    pub fn rustfmt(&self) -> PathBuf {
+        self.rustc
+            .with_file_name(format!("rustfmt{}", env::consts::EXE_SUFFIX))
     }
 
     /// Compiler version, such as `1.100.1`.
@@ -278,13 +308,11 @@ fn file_stamps(path: &Path) -> Option<(u64, u64)> {
 
 /// The rustup `settings.toml` that records the default toolchain, if any.
 fn rustup_settings_toml() -> Option<PathBuf> {
-    let rustup_home = env::var_os("RUSTUP_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("USERPROFILE")
-                .or_else(|| env::var_os("HOME"))
-                .map(|home| PathBuf::from(home).join(".rustup"))
-        })?;
+    let rustup_home = env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| {
+        env::var_os("USERPROFILE")
+            .or_else(|| env::var_os("HOME"))
+            .map(|home| PathBuf::from(home).join(".rustup"))
+    })?;
     Some(rustup_home.join("settings.toml"))
 }
 
@@ -363,6 +391,7 @@ fn load_cached_toolchain(key: &str) -> Option<Toolchain> {
         sysroot: cached.sysroot,
         cfg: cached.cfg,
         linker_args: cached.linker_args,
+        workspace_wrapper: None,
     })
 }
 
@@ -608,8 +637,7 @@ mod tests {
         };
 
         let bytes = serde_json::to_vec(&cached).expect("serialize");
-        let decoded: super::CachedToolchain =
-            serde_json::from_slice(&bytes).expect("deserialize");
+        let decoded: super::CachedToolchain = serde_json::from_slice(&bytes).expect("deserialize");
 
         assert_eq!(cached.rustc, decoded.rustc);
         assert_eq!(cached.version, decoded.version);

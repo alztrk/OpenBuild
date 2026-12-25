@@ -18,6 +18,7 @@ Options:
   --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of test binaries run in parallel (default: available CPUs)
   --no-run                Compile the tests without running them
+  --doc                   Run documentation tests with `rustdoc --test`
   -h, --help              Print this help
 
 FILTER is forwarded to every test harness as its name filter.
@@ -30,6 +31,8 @@ pub struct TestOptions {
     pub build: BuildOptions,
     /// Compile the test harnesses without running them.
     pub no_run: bool,
+    /// Run documentation tests (`rustdoc --test`) instead of unit tests.
+    pub doc: bool,
     /// Name filter forwarded to every harness.
     pub filter: Option<String>,
     /// Arguments forwarded to every harness.
@@ -44,6 +47,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let options = parse_args(args)?;
+    if options.doc {
+        return run_doc_tests(&options);
+    }
     let (plan, toolchain) = build::prepare_tests(&options.build)?;
     let started = Instant::now();
     let report = match options.build.jobs {
@@ -113,6 +119,48 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Runs documentation tests for every workspace member library target.
+fn run_doc_tests(options: &TestOptions) -> Result<(), String> {
+    let (plan, toolchain) = build::prepare(&options.build)?;
+    let started = Instant::now();
+    let report = match options.build.jobs {
+        Some(jobs) => plan.build_with_jobs(&toolchain, jobs),
+        None => plan.build(&toolchain),
+    }
+    .map_err(|error| error.to_string())?;
+    println!(
+        "test: {} units ({} compiled, {} cached) in {:.2?}",
+        report.total(),
+        report.compiled,
+        report.cached,
+        started.elapsed()
+    );
+
+    let outcomes = plan
+        .run_doctests(&toolchain, options.filter.as_deref(), &options.test_args)
+        .map_err(|error| error.to_string())?;
+
+    if outcomes.is_empty() {
+        println!("test: no documentation tests");
+        return Ok(());
+    }
+
+    let mut failed = 0usize;
+    for outcome in &outcomes {
+        print!("{}", outcome.stdout);
+        eprint!("{}", outcome.stderr);
+        if !outcome.success {
+            failed += 1;
+        }
+    }
+
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(format!("{failed} doctest target(s) failed"))
+    }
+}
+
 fn default_jobs() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
@@ -136,6 +184,7 @@ fn parse_args(args: &[String]) -> Result<TestOptions, String> {
                 options.build.target_dir = Some(PathBuf::from(next_value(&mut iter, arg)?));
             }
             "--no-run" => options.no_run = true,
+            "--doc" => options.doc = true,
             "-j" | "--jobs" => {
                 let raw = next_value(&mut iter, arg)?;
                 let parsed: usize = raw

@@ -480,6 +480,16 @@ fn check_reports_type_errors() {
         "stderr: {}",
         stderr(&output)
     );
+    assert!(
+        stderr(&output).contains("src/main.rs"),
+        "diagnostics should show the package-relative source path, got: {}",
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).contains("/openbuild/src/"),
+        "diagnostics leaked the remapped source path: {}",
+        stderr(&output)
+    );
 }
 
 #[test]

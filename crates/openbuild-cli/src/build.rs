@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use openbuild_engine::{BuildPlan, Profile};
+use openbuild_engine::{BuildPlan, MessageFormat, Profile};
 use openbuild_manifest::Workspace;
 use openbuild_resolve::{Platform, Resolution, resolve};
 use openbuild_toolchain::Toolchain;
@@ -33,6 +33,8 @@ pub struct BuildOptions {
     pub jobs: Option<usize>,
     /// Artifact directory override.
     pub target_dir: Option<PathBuf>,
+    /// Diagnostic output format (`human` or `json`).
+    pub message_format: Option<String>,
 }
 
 impl Default for BuildOptions {
@@ -43,6 +45,7 @@ impl Default for BuildOptions {
             target: None,
             jobs: None,
             target_dir: None,
+            message_format: None,
         }
     }
 }
@@ -69,19 +72,13 @@ pub fn run_check(args: &[String]) -> Result<(), String> {
     let options = parse_args(args)?;
     let (plan, toolchain) = prepare(&options)?;
     let started = Instant::now();
-    let report = match options.jobs {
-        Some(jobs) => plan.check_with_jobs(&toolchain, jobs),
-        None => plan.check(&toolchain),
-    }
-    .map_err(|error| error.to_string())?;
+    let format = parse_message_format(options.message_format.as_deref())?;
+    let report = plan
+        .check_with_format(&toolchain, jobs_or_default(options.jobs), format)
+        .map_err(|error| error.to_string())?;
 
-    println!(
-        "check: {} units ({} compiled, {} cached) in {:.2?}",
-        report.total(),
-        report.compiled,
-        report.cached,
-        started.elapsed()
-    );
+    let summary = format!(
+        "check: {} units ({} compiled, {} cached) in {:.2?}",\n        report.total(),\n        report.compiled,\n        report.cached,\n        started.elapsed()\n    );\n    if format == MessageFormat::Json {\n        eprintln!("{summary}");\n    } else {\n        println!("{summary}");\n    }
 
     Ok(())
 }
@@ -96,19 +93,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let options = parse_args(args)?;
     let (plan, toolchain) = prepare(&options)?;
     let started = Instant::now();
-    let report = match options.jobs {
-        Some(jobs) => plan.build_with_jobs(&toolchain, jobs),
-        None => plan.build(&toolchain),
-    }
-    .map_err(|error| error.to_string())?;
+    let format = parse_message_format(options.message_format.as_deref())?;
+    let report = plan
+        .build_with_format(&toolchain, jobs_or_default(options.jobs), format)
+        .map_err(|error| error.to_string())?;
 
-    println!(
-        "build: {} units ({} compiled, {} cached) in {:.2?}",
-        report.total(),
-        report.compiled,
-        report.cached,
-        started.elapsed()
-    );
+    let summary = format!(
+        "build: {} units ({} compiled, {} cached) in {:.2?}",\n        report.total(),\n        report.compiled,\n        report.cached,\n        started.elapsed()\n    );\n    if format == MessageFormat::Json {\n        eprintln!("{summary}");\n    } else {\n        println!("{summary}");\n    }
 
     Ok(())
 }
@@ -197,7 +188,27 @@ fn prepare_with_tests(
     Ok((plan, toolchain))
 }
 
-fn parse_args(args: &[String]) -> Result<BuildOptions, String> {
+/// Resolves `--message-format` to an engine [`MessageFormat`].
+fn parse_message_format(value: Option<&str>) -> Result<MessageFormat, String> {
+    match value {
+        None | Some("human") => Ok(MessageFormat::Human),
+        Some(
+            "json"
+            | "json-render-diagnostics"
+            | "json-diagnostic-short"
+            | "json-diagnostic-rendered-ansi",
+        ) => Ok(MessageFormat::Json),
+        Some(other) => Err(format!("invalid value `{other}` for `--message-format`")),
+    }
+}
+
+fn jobs_or_default(jobs: Option<usize>) -> usize {
+    jobs.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    })
+}
+
+pub(crate) fn parse_args(args: &[String]) -> Result<BuildOptions, String> {
     let mut options = BuildOptions::default();
     let mut iter = args.iter();
 
@@ -220,6 +231,12 @@ fn parse_args(args: &[String]) -> Result<BuildOptions, String> {
                     return Err(format!("`{arg}` must be at least 1"));
                 }
                 options.jobs = Some(parsed);
+            }
+            "--message-format" => {
+                options.message_format = Some(next_value(&mut iter, arg)?.to_owned());
+            }
+            other if other.starts_with("--message-format=") => {
+                options.message_format = Some(other["--message-format=".len()..].to_owned());
             }
             other => return Err(format!("unrecognized argument `{other}`")),
         }

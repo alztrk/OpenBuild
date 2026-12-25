@@ -179,6 +179,17 @@ pub(crate) fn compute_unit_hash(
     update_str(&mut hasher, unit.package.source.as_deref().unwrap_or(""));
     update_str(&mut hasher, &unit.crate_name);
     update_str(&mut hasher, crate_type_tag(unit.crate_type));
+    // The same package can compile once per graph (target vs build
+    // override); the profile settings distinguish most cases, but two
+    // contexts must never share an artifact even if they match.
+    update_str(
+        &mut hasher,
+        if unit.in_build_graph {
+            "build-graph"
+        } else {
+            "target-graph"
+        },
+    );
     update_str(
         &mut hasher,
         if unit.is_proc_macro_source {
@@ -448,9 +459,15 @@ fn absolute_path(path: &Path) -> PathBuf {
 }
 
 /// Hashes every input file referenced by `dep_info_path`.
+///
+/// Relative entries are resolved against `package_root`: rustc records
+/// the crate root as it was passed, and local crates are compiled with
+/// a path relative to their package root, never to the process working
+/// directory.
 pub(crate) fn hash_inputs(
     dep_info_path: &Path,
     fallback_src: &Path,
+    package_root: &Path,
     cache: &HashCache,
 ) -> BTreeMap<String, String> {
     let mut inputs = BTreeMap::new();
@@ -466,8 +483,13 @@ pub(crate) fn hash_inputs(
     };
 
     for path in candidates {
-        if let Ok(hash) = cache.hash_path(&path) {
-            inputs.insert(path.to_string_lossy().into_owned(), hash);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            package_root.join(path)
+        };
+        if let Ok(hash) = cache.hash_path(&resolved) {
+            inputs.insert(resolved.to_string_lossy().into_owned(), hash);
         }
     }
 
@@ -638,8 +660,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        HashCache, UnitFingerprint, hash_path, inputs_confined_to_root, is_fresh, load_fingerprint,
-        parse_dep_info, pool_checksum_for_root, save_fingerprint,
+        HashCache, UnitFingerprint, hash_inputs, hash_path, inputs_confined_to_root, is_fresh,
+        load_fingerprint, parse_dep_info, pool_checksum_for_root, save_fingerprint,
     };
 
     #[test]
@@ -668,6 +690,35 @@ C:\\proj\\src\\main.rs:\n";
             strings.contains(&"/tmp/src/lib.rs".to_owned()),
             "{strings:?}"
         );
+    }
+
+    #[test]
+    fn resolves_relative_dep_info_against_package_root() {
+        let dir = tempdir().expect("temp dir");
+        let src = dir.path().join("src").join("main.rs");
+        fs::create_dir_all(src.parent().expect("parent")).expect("src dir");
+        fs::write(&src, "fn main() {}").expect("write src");
+        let dep = dir.path().join("app.d");
+        fs::write(&dep, "out/app.exe: src/main.rs\n").expect("write dep-info");
+
+        let inputs = hash_inputs(
+            &dep,
+            &dir.path().join("fallback.rs"),
+            dir.path(),
+            &HashCache::default(),
+        );
+
+        let key = dir
+            .path()
+            .join("src/main.rs")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            inputs.get(&key),
+            Some(&hash_path(&src).expect("hash")),
+            "inputs: {inputs:?}"
+        );
+        assert!(!inputs.contains_key("src/main.rs"));
     }
 
     #[test]

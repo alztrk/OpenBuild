@@ -22,7 +22,9 @@ use crate::fingerprint::{
     script_output_hash, snapshot_build_script_watches,
 };
 use crate::profile::ProfileSettings;
-use crate::{BuildError, BuildMode, BuildPlan, BuildReport, CrateType, Unit};
+use crate::{
+    BuildError, BuildMode, BuildPlan, BuildReport, CrateType, DoctestOutcome, MessageFormat, Unit,
+};
 
 /// Subset of `rustc --error-format=json --json=artifacts,diagnostic-rendered-ansi`.
 #[derive(Debug, Deserialize)]
@@ -58,6 +60,8 @@ struct UnitJob<'a> {
     /// The artifact was restored from the cache, so `rustc` must not run.
     skip_compile: bool,
     cas_action_key: Option<String>,
+    /// How compiler diagnostics are reported for this run.
+    message_format: MessageFormat,
 }
 
 /// Outcome reported back from a worker thread.
@@ -117,6 +121,7 @@ pub(crate) fn execute_plan(
     toolchain: &Toolchain,
     mode: BuildMode,
     jobs: usize,
+    message_format: MessageFormat,
 ) -> Result<BuildReport, BuildError> {
     // Serialize builds that share a target directory (for example several
     // Git worktrees built with `--target-dir`).
@@ -139,7 +144,6 @@ pub(crate) fn execute_plan(
         std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
         std::env::var("RUSTFLAGS").ok().as_deref(),
     );
-    let toolchain_fp = toolchain.fingerprint();
     let jobs = jobs.max(1);
     let jobserver = jobserver::Client::new(jobs).ok();
     let cas = Cas::new(PkgConfig::from_env().home.join("cache").join("cas"));
@@ -151,7 +155,7 @@ pub(crate) fn execute_plan(
         &deps_dir,
         &fp_dir,
         &rustflags,
-        &toolchain_fp,
+        toolchain,
         &hash_cache,
     )?;
     let count = plan.units.len();
@@ -390,6 +394,7 @@ pub(crate) fn execute_plan(
                                 hash_inputs(
                                     dep_info_path.as_deref().unwrap_or(&meta.dep_info_path),
                                     &unit.src_path,
+                                    &unit.package_root,
                                     &hash_cache,
                                 )
                             };
@@ -488,6 +493,7 @@ pub(crate) fn execute_plan(
                     run_script_only,
                     skip_compile: restored_script,
                     cas_action_key: cas_key,
+                    message_format,
                 };
 
                 states[index] = UnitState::Running;
@@ -589,6 +595,158 @@ pub(crate) fn execute_plan(
     })
 }
 
+/// Runs `rustdoc --test` for every workspace member library target in the plan.
+///
+/// The plan must have been built first; artifacts are located by the same
+/// deterministic names `execute_plan` uses.
+#[allow(clippy::too_many_lines)] // one target pass with its rustdoc invocation
+pub(crate) fn run_doctests(
+    plan: &BuildPlan,
+    toolchain: &Toolchain,
+    filter: Option<&str>,
+    args: &[String],
+) -> Result<Vec<DoctestOutcome>, BuildError> {
+    let profile_dir = plan.target_dir.join(plan.profile.directory());
+    let deps_dir = profile_dir.join("deps");
+    let fp_dir = profile_dir.join(".fingerprint");
+    let rustflags = crate::rustflags(
+        std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
+        std::env::var("RUSTFLAGS").ok().as_deref(),
+    );
+    let hash_cache = HashCache::default();
+    let metas = build_unit_metas(
+        plan,
+        BuildMode::Build,
+        &deps_dir,
+        &fp_dir,
+        &rustflags,
+        toolchain,
+        &hash_cache,
+    )?;
+
+    let mut outcomes = Vec::new();
+    for (index, unit) in plan.units.iter().enumerate() {
+        if unit.crate_type != CrateType::Lib
+            || unit.in_build_graph
+            || unit.package.source.is_some()
+            || !plan.roots.contains(&unit.package)
+        {
+            continue;
+        }
+        let meta = &metas[index];
+        let mut command = Command::new(toolchain.rustdoc());
+        command.current_dir(&unit.package_root);
+        command
+            .arg(format!("--edition={}", unit.edition.as_str()))
+            .arg("--crate-type")
+            .arg("lib")
+            .arg("--color")
+            .arg("auto")
+            .arg("--crate-name")
+            .arg(&unit.crate_name)
+            .arg("--test");
+        let src_arg = unit
+            .src_path
+            .strip_prefix(&unit.package_root)
+            .unwrap_or(&unit.src_path);
+        command.arg(src_arg);
+        command.arg("--test-run-directory").arg(&unit.package_root);
+        command.arg("-C").arg("embed-bitcode=no");
+        command
+            .arg("--check-cfg")
+            .arg("cfg(docsrs,test)")
+            .arg("--check-cfg")
+            .arg(doctest_feature_check_cfg(&unit.features));
+        command
+            .arg("-L")
+            .arg(format!("dependency={}", deps_dir.display()));
+
+        // Doctests link against the crate's own built rlib.
+        let own_rlib = deps_dir.join(format!("lib{}-{}.rlib", unit.crate_name, meta.unit_hash));
+        command
+            .arg("--extern")
+            .arg(format!("{}={}", unit.crate_name, own_rlib.display()));
+
+        for dependency in &unit.dependencies {
+            let Some(&dep_index) = meta
+                .direct_deps
+                .iter()
+                .find(|&&idx| plan.units[idx].package == dependency.package)
+            else {
+                continue;
+            };
+            let dep_unit = &plan.units[dep_index];
+            let dep_hash = &metas[dep_index].unit_hash;
+            let path = if dep_unit.crate_type == CrateType::ProcMacro {
+                expected_meta_artifact_path(dep_unit, BuildMode::Build, &deps_dir, dep_hash)
+            } else {
+                deps_dir.join(format!("lib{}-{dep_hash}.rlib", dep_unit.crate_name))
+            };
+            command
+                .arg("--extern")
+                .arg(format!("{}={}", dependency.extern_name, path.display()));
+        }
+
+        for feature in &unit.features {
+            command
+                .arg("--cfg")
+                .arg(format!("feature={}", crate::quote_cfg(feature)));
+        }
+        for flag in &rustflags {
+            command.arg(flag);
+        }
+
+        command
+            .env("CARGO_MANIFEST_DIR", &unit.package_root)
+            .env("CARGO_PKG_NAME", &unit.package.name)
+            .env("CARGO_PKG_VERSION", crate::package_version(&unit.package))
+            .env(
+                "CARGO_PKG_VERSION_MAJOR",
+                crate::version_part(&unit.package, 0),
+            )
+            .env(
+                "CARGO_PKG_VERSION_MINOR",
+                crate::version_part(&unit.package, 1),
+            )
+            .env(
+                "CARGO_PKG_VERSION_PATCH",
+                crate::version_part(&unit.package, 2),
+            );
+
+        if filter.is_some() || !args.is_empty() {
+            command.arg("--");
+            if let Some(filter) = filter {
+                command.arg(filter);
+            }
+            command.args(args);
+        }
+
+        let output = command.output().map_err(|source| BuildError::Spawn {
+            command: format!(
+                "{} --test {}",
+                toolchain.rustdoc().display(),
+                unit.crate_name
+            ),
+            source,
+        })?;
+        outcomes.push(DoctestOutcome {
+            crate_name: unit.crate_name.clone(),
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(outcomes)
+}
+
+fn doctest_feature_check_cfg(features: &BTreeSet<String>) -> String {
+    let values: Vec<String> = features
+        .iter()
+        .map(|feature| format!("\"{feature}\""))
+        .collect();
+    format!("cfg(feature, values({}))", values.join(", "))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mark_cached(
     index: usize,
@@ -650,17 +808,24 @@ fn build_unit_metas(
     deps_dir: &Path,
     fp_dir: &Path,
     rustflags: &[String],
-    toolchain_fp: &str,
+    toolchain: &Toolchain,
     hash_cache: &HashCache,
 ) -> Result<Vec<UnitMeta>, BuildError> {
+    let toolchain_fp = toolchain.fingerprint();
     let count = plan.units.len();
-    let mut lib_unit_by_pkg: BTreeMap<PackageKey, usize> = BTreeMap::new();
+    // Libraries can exist twice for one package: once for the target graph
+    // and once for the build graph (build-override profile). Dependents
+    // link the variant compiled in their own context.
+    let mut lib_units_by_pkg: BTreeMap<PackageKey, Vec<(bool, usize)>> = BTreeMap::new();
     let mut script_unit_by_pkg: BTreeMap<PackageKey, usize> = BTreeMap::new();
 
     for (index, unit) in plan.units.iter().enumerate() {
         match unit.crate_type {
             CrateType::Lib | CrateType::ProcMacro => {
-                lib_unit_by_pkg.insert(unit.package.clone(), index);
+                lib_units_by_pkg
+                    .entry(unit.package.clone())
+                    .or_default()
+                    .push((unit.in_build_graph, index));
             }
             CrateType::BuildScript => {
                 script_unit_by_pkg.insert(unit.package.clone(), index);
@@ -668,6 +833,18 @@ fn build_unit_metas(
             CrateType::Bin | CrateType::Test => {}
         }
     }
+
+    let dep_variant = |package: &PackageKey, in_build_graph: bool| -> Option<usize> {
+        let variants = lib_units_by_pkg.get(package)?;
+        variants
+            .iter()
+            .find(|(context, _)| *context == in_build_graph)
+            // A package with a single variant (proc macros and build-only
+            // dependencies) is only compiled for the build graph; a target
+            // unit linking it still resolves to that unit.
+            .or_else(|| (variants.len() == 1).then(|| &variants[0]))
+            .map(|(_, index)| *index)
+    };
 
     let mut direct_deps_all: Vec<Vec<usize>> = Vec::with_capacity(count);
     let mut build_script_deps: Vec<Option<usize>> = Vec::with_capacity(count);
@@ -680,7 +857,7 @@ fn build_unit_metas(
         // during `openbuild check`.
         let effective_mode = if unit.crate_type == CrateType::BuildScript
             || unit.crate_type == CrateType::Test
-            || plan.full_build.contains(&unit.package)
+            || unit.in_build_graph
         {
             BuildMode::Build
         } else {
@@ -691,12 +868,12 @@ fn build_unit_metas(
             plan.profile,
             unit.crate_type,
             &plan.profiles,
-            plan.full_build.contains(&unit.package),
+            unit.in_build_graph,
         ));
 
         let mut deps = Vec::new();
         for dep in &unit.dependencies {
-            if let Some(&dep_index) = lib_unit_by_pkg.get(&dep.package)
+            if let Some(dep_index) = dep_variant(&dep.package, unit.in_build_graph)
                 && !deps.contains(&dep_index)
             {
                 deps.push(dep_index);
@@ -792,8 +969,8 @@ fn build_unit_metas(
             unit,
             &profile_settings_all[index],
             rustflags,
-            rustc_wrapper(unit.package.source.is_none()).as_deref(),
-            toolchain_fp,
+            rustc_wrapper(unit.package.source.is_none(), toolchain).as_deref(),
+            &toolchain_fp,
             &dep_hashes,
             mode_tag,
         );
@@ -1081,7 +1258,7 @@ fn run_unit_job(
     let mut emitted_meta: Option<PathBuf> = None;
 
     if !job.run_script_only {
-        let wrapper = rustc_wrapper(meta.is_local);
+        let wrapper = rustc_wrapper(meta.is_local, toolchain);
         let mut command = match &wrapper {
             Some(wrapper) => {
                 let mut command = Command::new(wrapper);
@@ -1094,6 +1271,22 @@ fn run_unit_job(
             server.configure(&mut command);
         }
 
+        // Compile local packages from their package root with a relative
+        // crate root, matching Cargo. Diagnostics and panic locations then
+        // read `src/lib.rs` rather than an absolute path, the artifact embeds
+        // the same relative path wherever the package is checked out (so it
+        // stays safe to share through the global CAS), and compiler-wrapper
+        // cache keys no longer depend on the directory `openbuild` was
+        // invoked from.
+        let src_arg: &Path = if meta.is_local {
+            unit.src_path
+                .strip_prefix(&unit.package_root)
+                .unwrap_or(&unit.src_path)
+        } else {
+            &unit.src_path
+        };
+        command.current_dir(&unit.package_root);
+
         command
             .arg("--crate-name")
             .arg(&unit.crate_name)
@@ -1103,7 +1296,7 @@ fn run_unit_job(
             // count and marks the whole invocation "multiple input files" —
             // i.e. non-cacheable, forcing a full recompile on every build.
             .arg(format!("--edition={}", unit.edition.as_str()))
-            .arg(&unit.src_path)
+            .arg(src_arg)
             .arg("--crate-type")
             .arg(match unit.crate_type {
                 CrateType::Lib => "lib",
@@ -1307,12 +1500,15 @@ fn run_unit_job(
                             emitted_link = Some(path);
                         }
                     }
-                    Ok(RustcMessage::Diagnostic {
-                        rendered: Some(rendered),
-                    }) => {
-                        diagnostics.push_str(&rendered);
+                    Ok(RustcMessage::Diagnostic { rendered }) => {
+                        if job.message_format == MessageFormat::Json {
+                            emit_json_message(unit, &line);
+                        }
+                        if let Some(rendered) = rendered {
+                            diagnostics.push_str(&rendered);
+                        }
                     }
-                    Ok(RustcMessage::Diagnostic { rendered: None } | RustcMessage::Other) => {}
+                    Ok(RustcMessage::Other) => {}
                     Err(_) => {
                         diagnostics.push_str(&line);
                         diagnostics.push('\n');
@@ -1333,7 +1529,7 @@ fn run_unit_job(
             });
         }
 
-        if !diagnostics.trim().is_empty() {
+        if job.message_format == MessageFormat::Human && !diagnostics.trim().is_empty() {
             eprint!("{diagnostics}");
         }
     }
@@ -1353,7 +1549,8 @@ fn run_unit_job(
     }
 
     let script_output = if unit.crate_type == CrateType::BuildScript {
-        let output = plan.run_build_script(unit, toolchain, jobserver, &job.dep_metadata, job.rustflags)?;
+        let output =
+            plan.run_build_script(unit, toolchain, jobserver, &job.dep_metadata, job.rustflags)?;
         for warning in &output.warnings {
             eprintln!("warning({}): {warning}", unit.package.name);
         }
@@ -1362,7 +1559,12 @@ fn run_unit_job(
         None
     };
 
-    let inputs = hash_inputs(&meta.dep_info_path, &unit.src_path, hash_cache);
+    let inputs = hash_inputs(
+        &meta.dep_info_path,
+        &unit.src_path,
+        &unit.package_root,
+        hash_cache,
+    );
     let mut artifacts = Vec::new();
     if let Some(path) = &final_artifact {
         artifacts.push(path.to_string_lossy().into_owned());
@@ -1428,18 +1630,71 @@ fn run_unit_job(
     })
 }
 
+/// Prints one rustc diagnostic as a Cargo `compiler-message` JSON line so
+/// rust-analyzer's flycheck can consume `openbuild check --message-format=json`.
+fn emit_json_message(unit: &Unit, raw: &str) {
+    let Ok(message) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    let (kind, crate_types) = match unit.crate_type {
+        CrateType::Lib => ("lib", "lib"),
+        CrateType::ProcMacro => ("proc-macro", "proc-macro"),
+        CrateType::BuildScript => ("custom-build", "bin"),
+        CrateType::Bin | CrateType::Test => ("bin", "bin"),
+    };
+    let manifest_path = unit.package_root.join("Cargo.toml");
+    let value = serde_json::json!({
+        "reason": "compiler-message",
+        "package_id": cargo_package_id(unit),
+        "manifest_path": manifest_path.to_string_lossy().replace('\\', "/"),
+        "target": {
+            "kind": [kind],
+            "crate_types": [crate_types],
+            "name": unit.crate_name,
+            "src_path": unit.src_path.to_string_lossy().replace('\\', "/"),
+            "edition": unit.edition.as_str(),
+            "doc": true,
+            "doctest": unit.crate_type == CrateType::Lib,
+            "test": false,
+        },
+        "message": message,
+    });
+    println!("{value}");
+}
+
+/// Cargo-style package id of `unit`'s package (`kind+source#name@version`).
+fn cargo_package_id(unit: &Unit) -> String {
+    let name = &unit.package.name;
+    let version = unit
+        .package
+        .version
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    match &unit.package.source {
+        Some(source) => {
+            let base = source.split('#').next().unwrap_or(source);
+            format!("{base}#{name}@{version}")
+        }
+        None => format!(
+            "path+file:///{}#{name}@{version}",
+            unit.package_root.to_string_lossy().replace('\\', "/")
+        ),
+    }
+}
+
 /// Compiler wrapper from the environment, mirroring Cargo.
 ///
 /// `RUSTC_WORKSPACE_WRAPPER` only applies to workspace members; both are
 /// commonly set to `sccache` or `cachepot`.
-fn rustc_wrapper(is_local: bool) -> Option<String> {
+fn rustc_wrapper(is_local: bool, toolchain: &Toolchain) -> Option<String> {
     let read = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let workspace = toolchain
+        .workspace_wrapper()
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| read("RUSTC_WORKSPACE_WRAPPER"));
 
-    select_wrapper(
-        is_local,
-        read("RUSTC_WORKSPACE_WRAPPER"),
-        read("RUSTC_WRAPPER"),
-    )
+    select_wrapper(is_local, workspace, read("RUSTC_WRAPPER"))
 }
 
 fn select_wrapper(

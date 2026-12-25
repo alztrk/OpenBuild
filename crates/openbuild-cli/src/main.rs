@@ -3,8 +3,10 @@
 mod add;
 mod build;
 mod clean;
+mod clippy;
 mod doctor;
 mod fetch;
+mod fmt;
 mod gc;
 mod ide;
 mod init;
@@ -66,6 +68,8 @@ fn main() -> ExitCode {
         Some("fetch") => finish(fetch::run(&args[1..])),
         Some("build") => finish(build::run(&args[1..])),
         Some("check") => finish(build::run_check(&args[1..])),
+        Some("clippy") => finish(clippy::run(&args[1..])),
+        Some("fmt") => finish(fmt::run(&args[1..])),
         Some("run") => finish(run::run(&args[1..])),
         Some("test") => finish(test::run(&args[1..])),
         Some("clean") => finish(clean::run(&args[1..])),

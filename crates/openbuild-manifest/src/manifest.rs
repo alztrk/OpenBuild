@@ -31,11 +31,9 @@ impl Workspace {
         // Absolute paths everywhere: relative roots leak into build-script
         // working directories, OUT_DIR paths and target directories, where a
         // second join against the process cwd corrupts them.
-        let absolute = std::path::absolute(path.as_ref()).map_err(|source| {
-            ManifestError::Io {
-                path: path.as_ref().to_path_buf(),
-                source,
-            }
+        let absolute = std::path::absolute(path.as_ref()).map_err(|source| ManifestError::Io {
+            path: path.as_ref().to_path_buf(),
+            source,
         })?;
         let path = discovery::normalize_path(&absolute);
         let manifest_path = locate_manifest(&path)?;
@@ -338,6 +336,7 @@ fn find_workspace_root(manifest_path: &Path) -> Result<PathBuf, ManifestError> {
     Ok(manifest_path.to_path_buf())
 }
 
+#[allow(clippy::too_many_lines)] // one manifest table walk
 fn parse_package(
     root: &Path,
     manifest_path: &Path,

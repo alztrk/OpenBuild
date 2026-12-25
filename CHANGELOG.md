@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Local crates are now compiled from their package root with a relative
+  crate root (`src/lib.rs`), like Cargo. Compiler diagnostics and panic
+  locations show the real `src/lib.rs` instead of a
+  `/openbuild/src/<crate>-<hash>/...` remapped path; the artifact still
+  embeds the relative path, so it stays path-independent for
+  cross-worktree CAS reuse, and compiler-wrapper cache keys (sccache) no
+  longer depend on the directory `openbuild` was invoked from. The
+  dependency scanner resolves the relative dep-info entries against the
+  package root.
 - Registry resolution now supports duplicate versions of one crate, like
   Cargo: solver package ids encode the semver compatibility class of each
   requirement, so incompatible classes (`windows-sys` `^0.61` and `^0.101`,

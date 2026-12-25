@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Registry resolution now supports duplicate versions of one crate, like
+  Cargo: solver package ids encode the semver compatibility class of each
+  requirement, so incompatible classes (`windows-sys` `^0.61` and `^0.101`,
+  or `core` `^1` and `^2`) resolve side by side while compatible ones stay
+  unified on a single version. Lockfile entries pin the right class per
+  dependent.
+
 ### Added
 
 - Phase 0 workspace skeleton: ten crates with an acyclic layered dependency

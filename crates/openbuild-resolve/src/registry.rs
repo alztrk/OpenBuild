@@ -25,6 +25,42 @@ use crate::platform::Platform;
 /// Crate names cannot contain `$`, so it never collides with a real package.
 const ROOT: &str = "$root";
 
+/// Builds the solver's package identity for one requirement edge.
+///
+/// Cargo unifies versions that belong to the same semver compatibility class
+/// (`^1.2` and `^1.5` pick a single `1.x`), but allows distinct `0.x` classes
+/// to coexist as duplicates (`windows-sys` `^0.61` and `^0.101` side by
+/// side). Encoding that class in the package id (`serde@1`,
+/// `windows-sys@0.61`) keeps compatible requirements unified while letting
+/// the solver choose more than one version of a crate when needed.
+///
+/// Versions of the same class always share exactly one id, because the class
+/// is a pure function of the requirement's leading comparator.
+fn package_id(name: &str, req: &VersionReq) -> String {
+    let Some(comparator) = req.comparators.first() else {
+        // `*` accepts everything; a single wildcard class per crate.
+        return name.to_owned();
+    };
+
+    let minor = comparator.minor.unwrap_or(0);
+    let patch = comparator.patch.unwrap_or(0);
+
+    if comparator.major > 0 {
+        format!("{name}@{major}", major = comparator.major)
+    } else if minor > 0 {
+        format!("{name}@0.{minor}")
+    } else if patch > 0 {
+        format!("{name}@0.0.{patch}")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Base crate name of a solver package id.
+fn package_base(id: &str) -> &str {
+    id.split_once('@').map_or(id, |(base, _)| base)
+}
+
 /// A direct registry requirement of the workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistryRequirement {
@@ -223,11 +259,19 @@ fn assemble(
     edges: &Edges,
     activated: &BTreeMap<String, BTreeSet<String>>,
 ) -> RegistryResolution {
+    let mut deduped = BTreeSet::new();
     let mut packages: Vec<RegistryPackage> = selected
         .iter()
-        .filter(|(name, _)| name.as_str() != ROOT)
-        .map(|(name, version)| {
-            let checksum = provider.versions(name).ok().and_then(|versions| {
+        .filter(|(id, _)| id.as_str() != ROOT)
+        .filter_map(|(id, version)| {
+            // Different compatibility classes of one crate may pick the same
+            // version; the resolution keeps one package per identity.
+            let name = package_base(id).to_owned();
+            if !deduped.insert((name.clone(), version.clone())) {
+                return None;
+            }
+
+            let checksum = provider.versions(&name).ok().and_then(|versions| {
                 versions.as_ref().and_then(|versions| {
                     versions
                         .iter()
@@ -240,24 +284,24 @@ fn assemble(
 
             let mut dependencies: BTreeSet<String> = BTreeSet::new();
 
-            let edge_names = edges
-                .get(&(name.clone(), version.clone()))
+            let edge_ids = edges
+                .get(&(id.clone(), version.clone()))
                 .into_iter()
                 .flat_map(|children| children.keys());
-            let activated_names = activated.get(name).into_iter().flatten();
+            let activated_ids = activated.get(package_base(id)).into_iter().flatten();
 
-            for dependency in edge_names.chain(activated_names) {
-                if let Some(dependency_version) = selected.get(dependency) {
-                    dependencies.insert(format!("{dependency} {dependency_version}"));
+            for child in edge_ids.chain(activated_ids) {
+                if let Some(dependency_version) = selected.get(child.as_str()) {
+                    dependencies.insert(format!("{} {dependency_version}", package_base(child)));
                 }
             }
 
-            RegistryPackage {
-                name: name.clone(),
+            Some(RegistryPackage {
+                name,
                 version: version.clone(),
                 checksum,
                 dependencies: dependencies.into_iter().collect(),
-            }
+            })
         })
         .collect();
 
@@ -266,6 +310,13 @@ fn assemble(
     RegistryResolution { packages }
 }
 
+/// Version of `base` name among the solved ids (any compatibility class).
+fn selected_for<'map>(selected: &'map Map<String, Version>, base: &str) -> Option<&'map Version> {
+    selected
+        .iter()
+        .find(|(id, _)| id.as_str() == base || package_base(id) == base)
+        .map(|(_, version)| version)
+}
 fn prefetch_missing(
     index: &dyn PackageIndex,
     cache: &RefCell<BTreeMap<String, Option<Arc<[IndexVersion]>>>>,
@@ -354,7 +405,7 @@ impl DependencyProvider for IndexProvider<'_> {
         _package_conflicts_counts: &PackageResolutionStatistics,
     ) -> Self::Priority {
         let count = self
-            .versions(package)
+            .versions(package_base(package))
             .ok()
             .and_then(|versions| {
                 versions.as_ref().map(|versions| {
@@ -379,7 +430,7 @@ impl DependencyProvider for IndexProvider<'_> {
             return Ok(Some(Version::new(0, 0, 0)));
         }
 
-        let versions = self.versions(package)?;
+        let versions = self.versions(package_base(package))?;
         let Some(versions) = versions.as_deref() else {
             return Ok(None);
         };
@@ -407,17 +458,18 @@ impl DependencyProvider for IndexProvider<'_> {
             let mut constraints: Map<String, Ranges<Version>> = Map::default();
 
             for requirement in self.requirements {
+                let id = package_id(&requirement.name, &requirement.req);
                 let ranges = ranges_from_req(&requirement.req);
                 let merged = constraints
-                    .get(&requirement.name)
+                    .get(&id)
                     .map_or_else(|| ranges.clone(), |existing| existing.intersection(&ranges));
-                constraints.insert(requirement.name.clone(), merged);
+                constraints.insert(id, merged);
             }
 
             return Ok(Dependencies::Available(constraints));
         }
 
-        let versions = self.versions(package)?;
+        let versions = self.versions(package_base(package))?;
         let Some(entry) = versions
             .as_deref()
             .and_then(|versions| versions.iter().find(|entry| &entry.version == version))
@@ -444,12 +496,13 @@ impl DependencyProvider for IndexProvider<'_> {
             }
 
             let name = dependency.package_name().to_owned();
+            let id = package_id(&name, &dependency.req);
             let ranges = ranges_from_req(&dependency.req);
             let merged = constraints
-                .get(&name)
+                .get(&id)
                 .map_or_else(|| ranges.clone(), |existing| existing.intersection(&ranges));
-            constraints.insert(name.clone(), merged);
-            edges.entry(name).or_default().merge(dependency);
+            constraints.insert(id.clone(), merged);
+            edges.entry(id).or_default().merge(dependency);
         }
 
         let dep_names: Vec<&str> = constraints.keys().map(String::as_str).collect();
@@ -516,12 +569,12 @@ fn propagate_features(
             if request.default_features {
                 propagation
                     .queue
-                    .push_back((child.clone(), "default".to_owned()));
+                    .push_back((package_base(child).to_owned(), "default".to_owned()));
             }
             for feature in &request.features {
                 propagation
                     .queue
-                    .push_back((child.clone(), feature.clone()));
+                    .push_back((package_base(child).to_owned(), feature.clone()));
             }
         }
     }
@@ -557,10 +610,10 @@ impl Propagation<'_, '_> {
         }
 
         let provider = self.provider;
-        let Some(version) = self.selected.get(package).cloned() else {
+        let Some(version) = selected_for(self.selected, package).cloned() else {
             return Ok(());
         };
-        let versions = provider.versions(package)?;
+        let versions = provider.versions(package_base(package))?;
         let Some(entry) = versions
             .as_deref()
             .and_then(|versions| versions.iter().find(|entry| entry.version == version))
@@ -581,10 +634,9 @@ impl Propagation<'_, '_> {
                 let (dependency, weak) = dependency
                     .strip_suffix('?')
                     .map_or((dependency, false), |name| (name, true));
-                let active = self
-                    .activated
-                    .get(package)
-                    .is_some_and(|activated| activated.contains(dependency));
+                let active = self.activated.get(package).is_some_and(|activated| {
+                    activated.iter().any(|id| package_base(id) == dependency)
+                });
 
                 if !weak || active {
                     if !active {
@@ -618,13 +670,15 @@ impl Propagation<'_, '_> {
 
         for dependency in declarations {
             // Keep target-specific optional dependencies in the lockfile so
-            // resolution stays platform-independent.
+            // resolution stays platform-independent. Ids are recorded so the
+            // assembled lockfile pins the right compatibility class.
+            let child = dependency.package_name().to_owned();
+            let child_id = package_id(&child, &dependency.req);
+
             self.activated
                 .entry(parent.to_owned())
                 .or_default()
-                .insert(name.to_owned());
-
-            let child = dependency.package_name().to_owned();
+                .insert(child_id.clone());
 
             if dependency.default_features {
                 self.queue.push_back((child.clone(), "default".to_owned()));
@@ -633,9 +687,12 @@ impl Propagation<'_, '_> {
                 self.queue.push_back((child.clone(), feature.clone()));
             }
 
+            // Class ids decide which solved version to consult: the
+            // requirement's own compatibility class, or any id when the req
+            // is a wildcard.
             let satisfied = self
                 .selected
-                .get(&child)
+                .get(&child_id)
                 .is_some_and(|version| dependency.req.matches(version));
 
             if !satisfied {
@@ -840,6 +897,75 @@ mod tests {
     }
 
     #[test]
+    fn selects_incompatible_minor_classes_as_duplicates() {
+        // Mirrors the real-world tokio tree: tokio 1.x now depends on
+        // `windows-sys ^0.101` while its transitive `mio` still pins
+        // `windows-sys ^0.61`. Cargo resolves both classes side by side.
+        let mut index = MemoryIndex::new();
+        index.insert(entry(
+            "tokio",
+            "1.55.0",
+            vec![
+                dependency("mio", "^1.2.5"),
+                dependency("windows-sys", "^0.101"),
+            ],
+        ));
+        index.insert(entry(
+            "mio",
+            "1.2.6",
+            vec![dependency("windows-sys", "^0.61")],
+        ));
+        index.insert(entry(
+            "windows-sys",
+            "0.101.0",
+            vec![dependency("windows-link", "^0.101")],
+        ));
+        index.insert(entry(
+            "windows-sys",
+            "0.61.2",
+            vec![dependency("windows-link", "^0.2.1")],
+        ));
+        index.insert(entry("windows-link", "0.101.0", Vec::new()));
+        index.insert(entry("windows-link", "0.2.1", Vec::new()));
+
+        let resolution =
+            resolve_registry(&index, &[requirement("tokio", "^1")], &options()).expect("resolves");
+
+        assert_eq!(resolution.version("tokio"), Some(&Version::new(1, 55, 0)));
+        let versions: Vec<Version> = resolution
+            .packages
+            .iter()
+            .filter(|package| package.name == "windows-sys")
+            .map(|package| package.version.clone())
+            .collect();
+        assert_eq!(
+            versions,
+            [Version::new(0, 61, 2), Version::new(0, 101, 0)],
+            "both incompatible windows-sys classes resolve side by side"
+        );
+
+        let windows_link: Vec<Version> = resolution
+            .packages
+            .iter()
+            .filter(|package| package.name == "windows-link")
+            .map(|package| package.version.clone())
+            .collect();
+        assert_eq!(
+            windows_link,
+            [Version::new(0, 2, 1), Version::new(0, 101, 0)],
+            "both windows-link classes resolve side by side"
+        );
+
+        // The lockfile entries pin the right class per dependent.
+        let tokio = resolution
+            .packages
+            .iter()
+            .find(|package| package.name == "tokio")
+            .expect("tokio resolved");
+        assert_eq!(tokio.dependencies, ["mio 1.2.6", "windows-sys 0.101.0"]);
+    }
+
+    #[test]
     fn selects_the_highest_compatible_version() {
         let mut index = MemoryIndex::new();
         index.insert(entry("app", "0.1.0", Vec::new()));
@@ -890,12 +1016,52 @@ mod tests {
     }
 
     #[test]
-    fn reports_pubgrub_conflicts() {
+    fn resolves_incompatible_major_classes_as_duplicates() {
+        // Mirrors Cargo: `app` needs `core ^1` while `tool` needs `core ^2`;
+        // both versions are kept in the lockfile.
         let mut index = MemoryIndex::new();
         index.insert(entry("app", "1.0.0", vec![dependency("core", "^1")]));
         index.insert(entry("core", "1.0.0", Vec::new()));
         index.insert(entry("tool", "1.0.0", vec![dependency("core", "^2")]));
         index.insert(entry("core", "2.0.0", Vec::new()));
+
+        let resolution = resolve_registry(
+            &index,
+            &[requirement("app", "^1"), requirement("tool", "^1")],
+            &options(),
+        )
+        .expect("resolves");
+
+        let core_versions: Vec<Version> = resolution
+            .packages
+            .iter()
+            .filter(|package| package.name == "core")
+            .map(|package| package.version.clone())
+            .collect();
+
+        assert_eq!(
+            core_versions,
+            [Version::new(1, 0, 0), Version::new(2, 0, 0)],
+            "both core versions coexist"
+        );
+        assert_eq!(resolution.version("app"), Some(&Version::new(1, 0, 0)));
+        let app = resolution
+            .packages
+            .iter()
+            .find(|package| package.name == "app")
+            .expect("app resolved");
+        assert_eq!(app.dependencies, ["core 1.0.0"], "they pin their own class");
+    }
+
+    #[test]
+    fn reports_pubgrub_conflicts() {
+        // `app` accepts `core ^1`, `tool` pins `core = 1.5.0` (same
+        // compatibility class), and only `core 1.0.0` exists: the ranges
+        // intersect to an empty candidate set.
+        let mut index = MemoryIndex::new();
+        index.insert(entry("app", "1.0.0", vec![dependency("core", "^1")]));
+        index.insert(entry("core", "1.0.0", Vec::new()));
+        index.insert(entry("tool", "1.0.0", vec![dependency("core", "=1.5.0")]));
 
         let error = resolve_registry(
             &index,
@@ -909,10 +1075,7 @@ mod tests {
             message.contains("core"),
             "report names the conflict: {message}"
         );
-        assert!(
-            message.contains("1.0.0") && message.contains("2.0.0"),
-            "report shows both ranges: {message}"
-        );
+        assert!(message.contains("1.5.0"), "report shows the pin: {message}");
     }
 
     #[test]

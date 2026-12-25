@@ -117,6 +117,12 @@ impl Toolchain {
         &self.rustc
     }
 
+    /// Path of the `rustdoc` executable, resolved next to `rustc`.
+    #[must_use]
+    pub fn rustdoc(&self) -> PathBuf {
+        self.rustc.with_file_name("rustdoc")
+    }
+
     /// Compiler version, such as `1.100.1`.
     #[must_use]
     pub fn version(&self) -> &str {

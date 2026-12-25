@@ -227,7 +227,10 @@ pub(crate) fn compute_cas_action_key(
     script_hash: Option<&str>,
 ) -> String {
     let mut hasher = Hasher::new();
-    update_str(&mut hasher, "openbuild-ac-v2");
+    // v3: the engine now embeds LLVM bitcode (`-C embed-bitcode=yes`) into LTO
+    // units so the final link can consume it. Earlier actions were cached
+    // without bitcode, so bump the action-key version to invalidate them.
+    update_str(&mut hasher, "openbuild-ac-v3");
     update_str(&mut hasher, unit_hash);
     update_str(&mut hasher, source_id);
     for dep in dep_cas_keys {

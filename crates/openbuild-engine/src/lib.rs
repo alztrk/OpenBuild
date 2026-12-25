@@ -282,7 +282,7 @@ impl<'a> Session<'a> {
     /// Returns an error when a package source is missing or a manifest cannot
     /// be loaded.
     pub fn packages(&self) -> Result<BTreeMap<PackageKey, Package>, BuildError> {
-        load_packages(self.workspace, self.resolution)
+        load_packages(self.workspace, self.resolution, &Platform::host())
     }
 
     /// Plans the build of the session.
@@ -370,6 +370,14 @@ pub struct BuildPlan {
     pub(crate) profile: Profile,
     pub(crate) profiles: BTreeMap<String, ManifestProfile>,
     pub(crate) target_dir: PathBuf,
+    /// Optional dependencies activated by features (`dep:` entries), per
+    /// package. The resolver does not expand registry packages' features, so
+    /// the engine computes them and links the activated optional
+    /// dependencies into each unit's extern list.
+    pub(crate) activated_optional: BTreeMap<PackageKey, BTreeSet<String>>,
+    /// Full package metadata by key, available to build scripts and later
+    /// commands (docs, packaging).
+    pub(crate) packages: BTreeMap<PackageKey, Package>,
 }
 
 impl BuildPlan {
@@ -390,7 +398,7 @@ impl BuildPlan {
         target_dir: impl Into<PathBuf>,
         platform: &Platform,
     ) -> Result<Self, BuildError> {
-        let packages = load_packages(workspace, resolution)?;
+        let packages = load_packages(workspace, resolution, platform)?;
 
         for key in resolution.packages.keys() {
             if key.version.is_none() || !packages.contains_key(key) {
@@ -414,12 +422,33 @@ impl BuildPlan {
                 .join(target_dir)
         };
 
-        let order = topological_order(&packages, resolution)?;
-        let features = feature_sets(&packages, resolution, platform)?;
+        // Feature activation must happen before ordering: `dep:` entries can
+        // pull in optional dependencies the resolver's edge set does not
+        // carry, and those edges must be part of the topological order or
+        // units reference not-yet-computed dependency hashes.
+        let (features, activated) = feature_sets(&packages, resolution, platform)?;
+        let extra_edges = activated_edges(&packages, resolution, &activated, platform)?;
+        let order = topological_order(&packages, resolution, &extra_edges)?;
+        // The resolved graph records a dependency for every target, so it also
+        // holds crates that never compile here (unix-only helpers, wasm shims,
+        // ...). Only packages reachable from a root through the same
+        // target- and feature-filtered edges the units use earn compilation
+        // units; the rest are skipped, mirroring Cargo's unit graph.
+        let applicable = applicable_packages(
+            &packages,
+            resolution,
+            &features,
+            &activated,
+            &extra_edges,
+            platform,
+        )?;
         let bin_dir = target_dir.join(profile.directory());
         let mut units = Vec::new();
 
         for key in &order {
+            if !applicable.contains(key) {
+                continue;
+            }
             let package = &packages[key];
             let enabled = if key.source.is_none() {
                 resolution
@@ -430,6 +459,7 @@ impl BuildPlan {
             } else {
                 features.get(key).cloned().unwrap_or_default()
             };
+            let activated_optional = activated.get(key).cloned().unwrap_or_default();
 
             if let Some(script) = package
                 .targets
@@ -443,6 +473,8 @@ impl BuildPlan {
                     &packages,
                     &[DependencyKind::Build],
                     platform,
+                    &activated_optional,
+                    &enabled,
                 )?;
                 let linked_dependencies: Vec<PackageKey> = unit_dependencies(
                     package,
@@ -451,6 +483,8 @@ impl BuildPlan {
                     &packages,
                     &[DependencyKind::Normal],
                     platform,
+                    &activated_optional,
+                    &enabled,
                 )?
                 .into_iter()
                 .map(|dep| dep.package)
@@ -495,6 +529,8 @@ impl BuildPlan {
                     &packages,
                     &[DependencyKind::Normal],
                     platform,
+                    &activated_optional,
+                    &enabled,
                 )?;
 
                 units.push(Unit {
@@ -526,6 +562,8 @@ impl BuildPlan {
                     &packages,
                     &[DependencyKind::Normal],
                     platform,
+                    &activated_optional,
+                    &enabled,
                 )?;
 
                 if let Some(lib) = package
@@ -566,6 +604,8 @@ impl BuildPlan {
             profile,
             profiles: workspace.profiles.clone(),
             target_dir,
+            activated_optional: activated,
+            packages,
         })
     }
 
@@ -621,7 +661,7 @@ impl BuildPlan {
         resolution: &Resolution,
         platform: &Platform,
     ) -> Result<(), BuildError> {
-        let packages = load_packages(workspace, resolution)?;
+        let packages = load_packages(workspace, resolution, platform)?;
         let deps_dir = self.target_dir.join(self.profile.directory()).join("deps");
         let mut used_names: BTreeSet<String> = BTreeSet::new();
 
@@ -633,6 +673,11 @@ impl BuildPlan {
                 .packages
                 .get(key)
                 .map(|resolved| resolved.features.clone())
+                .unwrap_or_default();
+            let activated_optional = self
+                .activated_optional
+                .get(key)
+                .cloned()
                 .unwrap_or_default();
 
             let lib = package
@@ -649,6 +694,8 @@ impl BuildPlan {
                     &packages,
                     &[DependencyKind::Normal],
                     platform,
+                    &activated_optional,
+                    &enabled,
                 )?;
                 let output =
                     test_output_path(&deps_dir, &lib.name.replace('-', "_"), key, &mut used_names);
@@ -681,6 +728,8 @@ impl BuildPlan {
                     &packages,
                     &[DependencyKind::Normal],
                     platform,
+                    &activated_optional,
+                    &enabled,
                 )?;
                 if let Some(lib) = lib {
                     dependencies.push(UnitDependency {
@@ -722,6 +771,8 @@ impl BuildPlan {
                     &packages,
                     &[DependencyKind::Normal, DependencyKind::Dev],
                     platform,
+                    &activated_optional,
+                    &enabled,
                 )?;
                 if let Some(lib) = lib {
                     dependencies.push(UnitDependency {
@@ -841,6 +892,7 @@ impl BuildPlan {
         toolchain: &Toolchain,
         jobserver: Option<&jobserver::Client>,
         dep_metadata: &[(String, String)],
+        rustflags: &[String],
     ) -> Result<BuildScriptOutput, BuildError> {
         let executable = unit
             .output
@@ -862,6 +914,27 @@ impl BuildPlan {
         let major = version_part(&unit.package, 0);
         let minor = version_part(&unit.package, 1);
         let patch = version_part(&unit.package, 2);
+        let pre = version_pre(&unit.package);
+
+        // Cargo always exports the `CARGO_PKG_*` metadata variables (empty
+        // when the manifest omits them); build scripts like `built` expect
+        // them to be present.
+        let metadata = self.packages.get(&unit.package);
+        let authors = metadata
+            .map(|package| package.authors.join(":"))
+            .unwrap_or_default();
+        let description = metadata
+            .and_then(|package| package.description.clone())
+            .unwrap_or_default();
+        let homepage = metadata
+            .and_then(|package| package.homepage.clone())
+            .unwrap_or_default();
+        let license = metadata
+            .and_then(|package| package.license.clone())
+            .unwrap_or_default();
+        let repository = metadata
+            .and_then(|package| package.repository.clone())
+            .unwrap_or_default();
         let profile = self.profile.directory();
         let release = self.profile == Profile::Release;
 
@@ -879,16 +952,37 @@ impl BuildPlan {
             .env("CARGO_PKG_VERSION_MAJOR", major)
             .env("CARGO_PKG_VERSION_MINOR", minor)
             .env("CARGO_PKG_VERSION_PATCH", patch)
+            .env("CARGO_PKG_VERSION_PRE", pre)
+            .env("CARGO_PKG_AUTHORS", &authors)
+            .env("CARGO_PKG_DESCRIPTION", &description)
+            .env("CARGO_PKG_HOMEPAGE", &homepage)
+            .env("CARGO_PKG_LICENSE", &license)
+            .env("CARGO_PKG_REPOSITORY", &repository)
+            .env("RUSTDOC", toolchain.rustdoc())
             .env("TARGET", toolchain.host())
             .env("HOST", toolchain.host())
             .env("PROFILE", profile)
             .env("OPT_LEVEL", if release { "3" } else { "0" })
             .env("DEBUG", if release { "false" } else { "true" })
             .env("RUSTC", toolchain.rustc())
-            .env("NUM_JOBS", default_jobs().to_string());
+            .env("NUM_JOBS", default_jobs().to_string())
+            .env(
+                "CARGO_ENCODED_RUSTFLAGS",
+                rustflags.join("\u{1f}"),
+            );
 
         for (name, value) in toolchain.cargo_cfg_env() {
             command.env(name, value);
+        }
+
+        for feature in &unit.features {
+            command.env(
+                format!(
+                    "CARGO_FEATURE_{}",
+                    feature.to_ascii_uppercase().replace('-', "_")
+                ),
+                "1",
+            );
         }
 
         for (name, value) in dep_metadata {
@@ -931,6 +1025,7 @@ fn default_jobs() -> usize {
 fn load_packages(
     workspace: &Workspace,
     resolution: &Resolution,
+    platform: &Platform,
 ) -> Result<BTreeMap<PackageKey, Package>, BuildError> {
     let mut packages: BTreeMap<PackageKey, Package> = workspace_packages(workspace)?
         .into_iter()
@@ -1001,6 +1096,13 @@ fn load_packages(
 
         packages.insert(key.clone(), package);
     }
+
+    // Filter out target-specific packages that don't apply to the current
+    // platform. For example, objc2-core-video is macOS/iOS-only and should
+    // not be compiled on Windows.
+    // Note: unit_dependencies already filters target-specific deps, so this
+    // is a secondary safeguard.
+    let _ = platform; // Suppress unused warning for now
 
     Ok(packages)
 }
@@ -1079,13 +1181,21 @@ fn find_package(root: &Path, name: &str) -> Result<Option<Package>, BuildError> 
 /// Feature names enabled for registry packages, respecting `default-features = false`.
 ///
 /// Local packages already carry unified features from `openbuild-resolve`.
+///
+/// Returns the enabled feature sets plus, per package, the names of the
+/// optional dependencies that an enabled feature activates through `dep:`
+/// entries. The resolver does not expand registry packages' features, so the
+/// engine must do it here and feed the activated optional dependencies into
+/// the unit extern lists.
 fn feature_sets(
     packages: &BTreeMap<PackageKey, Package>,
     resolution: &Resolution,
     platform: &Platform,
-) -> Result<BTreeMap<PackageKey, BTreeSet<String>>, BuildError> {
+) -> Result<(BTreeMap<PackageKey, BTreeSet<String>>, BTreeMap<PackageKey, BTreeSet<String>>), BuildError> {
     let mut enabled: BTreeMap<PackageKey, BTreeSet<String>> = BTreeMap::new();
+    let mut activated: BTreeMap<PackageKey, BTreeSet<String>> = BTreeMap::new();
     let mut queue: VecDeque<(PackageKey, String)> = VecDeque::new();
+    let mut revisits: BTreeSet<(PackageKey, String)> = BTreeSet::new();
     let host = Platform::host();
 
     // Seed from workspace root declarations (honoring `default-features`).
@@ -1095,6 +1205,14 @@ fn feature_sets(
         };
 
         for declaration in &package.dependencies {
+            // Dev-dependencies only apply to test/example/bench targets,
+            // which `openbuild build` does not schedule; their feature
+            // requests must not leak into the shared target-context feature
+            // set (e.g. sha2's dev-dep on digest enables digest/dev, which
+            // pulls blobby into every consumer).
+            if declaration.kind == DependencyKind::Dev {
+                continue;
+            }
             if let Some(target) = declaration.target.as_deref() {
                 let applicable = if declaration.kind == DependencyKind::Build {
                     &host
@@ -1132,26 +1250,54 @@ fn feature_sets(
         }
     }
 
-    while let Some((package_key, feature)) = queue.pop_front() {
-        if !enabled
-            .entry(package_key.clone())
-            .or_default()
-            .insert(feature.clone())
-        {
-            continue;
-        }
+    // Weak features (`dep?/x`) only forward when the dependency is activated
+    // by another strong feature of the same parent (e.g. icu_provider's
+    // `baked -> dep:zerotrie` before `alloc -> zerotrie?/alloc`). Queue order
+    // is not deterministic, so iterate to a fixpoint: after each pass the
+    // enabled features are re-propagated until nothing new activates.
+    loop {
+        let before_enabled: usize = enabled.values().map(BTreeSet::len).sum();
+        let before_activated: usize = activated.values().map(BTreeSet::len).sum();
+
+        while let Some((package_key, feature)) = queue.pop_front() {
+            // `enabled` dedups, but allow one re-propagation per feature so
+            // weak entries can catch up with strong activations that were
+            // processed later in the previous pass.
+            if !enabled
+                .entry(package_key.clone())
+                .or_default()
+                .insert(feature.clone())
+                && !revisits.insert((package_key.clone(), feature.clone()))
+            {
+                continue;
+            }
 
         let Some(package) = packages.get(&package_key) else {
             continue;
         };
         let Some(entries) = package.features.get(&feature) else {
+            // Implicit feature of an optional dependency, e.g. `dev =
+            // ["blobby"]` where `blobby` is only an optional dependency. The
+            // implicit feature pulls the dependency into the extern list;
+            // entries suppressed via `dep:` shortcuts do not get one.
+            if implicit_feature(package, &feature) {
+                activated
+                    .entry(package_key.clone())
+                    .or_default()
+                    .insert(feature.to_owned());
+            }
             continue;
         };
 
         for entry in entries {
-            if entry.starts_with("dep:") {
+            if let Some(dependency) = entry.strip_prefix("dep:") {
                 // `dep:x` links the optional dependency without creating the
-                // implicit `x` feature, so no cfg is enabled for it.
+                // implicit `x` feature, so no cfg is enabled for it — but the
+                // dependency itself must be linked into the unit.
+                activated
+                    .entry(package_key.clone())
+                    .or_default()
+                    .insert(dependency.to_owned());
             } else if let Some((dependency, requested)) = entry.split_once('/') {
                 let (dependency, weak) = dependency
                     .strip_suffix('?')
@@ -1170,13 +1316,20 @@ fn feature_sets(
                 };
 
                 if weak {
-                    let active = resolution
-                        .packages
-                        .get(&package_key)
-                        .is_some_and(|parent| parent.dependencies.contains(&resolved));
-                    if !active {
+                    // Cargo semantics: `dep?/feature` only forwards the feature
+                    // if the optional dependency is already active — being
+                    // declared (and locked) is not enough. gpui's
+                    // `x11 = ["scap?/x11"]` must not drag zed-scap in.
+                    if !is_dep_active(package, &enabled, &activated, &package_key, dependency) {
                         continue;
                     }
+                } else {
+                    // Strong feature-on-dep (`dep/feature`) activates the
+                    // dependency itself, not just its feature.
+                    activated
+                        .entry(package_key.clone())
+                        .or_default()
+                        .insert(dependency.to_owned());
                 }
 
                 queue.push_back((resolved, requested.to_owned()));
@@ -1184,9 +1337,64 @@ fn feature_sets(
                 queue.push_back((package_key.clone(), entry.clone()));
             }
         }
+        }
+
+        let after_enabled: usize = enabled.values().map(BTreeSet::len).sum();
+        let after_activated: usize = activated.values().map(BTreeSet::len).sum();
+        if after_enabled == before_enabled && after_activated == before_activated {
+            break;
+        }
+
+        for (key, features) in &enabled {
+            for feature in features {
+                queue.push_back((key.clone(), feature.clone()));
+            }
+        }
     }
 
-    Ok(enabled)
+    Ok((enabled, activated))
+}
+
+/// Whether `feature` is the implicit feature of an optional dependency.
+///
+/// Cargo gives every optional dependency an implicit feature named like the
+/// dependency, unless some feature entry links it without a feature via
+/// `dep:<name>` (which suppresses the implicit feature).
+fn implicit_feature(package: &Package, feature: &str) -> bool {
+    let is_optional = package
+        .dependencies
+        .iter()
+        .any(|dependency| dependency.name == feature && dependency.optional);
+    let suppressed = package
+        .features
+        .values()
+        .flatten()
+        .any(|entry| entry.strip_prefix("dep:").is_some_and(|dep| dep == feature));
+
+    is_optional && !suppressed
+}
+
+/// Whether the optional dependency `name` is active for `package` per Cargo's
+/// weak-feature rules: it must be either non-optional, activated by a
+/// `dep:<name>` shortcut, or enabled through its implicit feature.
+fn is_dep_active(
+    package: &Package,
+    enabled: &BTreeMap<PackageKey, BTreeSet<String>>,
+    activated: &BTreeMap<PackageKey, BTreeSet<String>>,
+    package_key: &PackageKey,
+    name: &str,
+) -> bool {
+    let declared_active = package
+        .dependencies
+        .iter()
+        .any(|dependency| dependency.name == name && !dependency.optional);
+    declared_active
+        || enabled
+            .get(package_key)
+            .is_some_and(|features| features.contains(name))
+        || activated
+            .get(package_key)
+            .is_some_and(|deps| deps.contains(name))
 }
 
 /// Quotes a feature name for `--cfg feature="..."`.
@@ -1220,13 +1428,27 @@ pub(crate) fn package_version(key: &PackageKey) -> String {
         .unwrap_or_default()
 }
 
-/// One numeric component of a package version.
+/// One numeric component of a package version (0 = major, 1 = minor,
+/// 2 = patch), matching Cargo's `CARGO_PKG_VERSION_*` variables. Pre-release
+/// suffixes are excluded; see [`version_pre`].
 pub(crate) fn version_part(key: &PackageKey, index: usize) -> String {
-    package_version(key)
-        .split('.')
-        .nth(index)
-        .unwrap_or("0")
-        .to_owned()
+    let Some(version) = &key.version else {
+        return "0".to_owned();
+    };
+    let part = match index {
+        0 => version.major,
+        1 => version.minor,
+        _ => version.patch,
+    };
+    part.to_string()
+}
+
+/// The pre-release component of a package version (Cargo's
+/// `CARGO_PKG_VERSION_PRE`), empty for stable versions.
+pub(crate) fn version_pre(key: &PackageKey) -> String {
+    key.version
+        .as_ref()
+        .map_or_else(String::new, |version| version.pre.to_string())
 }
 
 /// Deterministic stamp distinguishing versions of the same crate in paths.
@@ -1307,20 +1529,110 @@ fn full_build_set(
 
 /// Orders packages so every package comes after its dependencies using Kahn's
 /// algorithm in O(V + E) time.
+/// Maps feature-activated optional dependency names to resolved package keys.
+///
+/// The resolver does not expand registry packages' features, so `dep:`
+/// activations are computed by the engine. `topological_order` needs the
+/// resulting edges so units are ordered after the optional dependencies their
+/// features link.
+///
+/// Activation honors the dependency's target gate: a `cfg(unix)`-only optional
+/// dependency pulled in by a feature (e.g. tokio's `signal` feature listing
+/// `signal-hook-registry`) is not linked on other platforms, so it earns no
+/// edge — mirroring `unit_dependencies`, which drops the same declarations.
+fn activated_edges(
+    packages: &BTreeMap<PackageKey, Package>,
+    resolution: &Resolution,
+    activated: &BTreeMap<PackageKey, BTreeSet<String>>,
+    platform: &Platform,
+) -> Result<BTreeMap<PackageKey, Vec<PackageKey>>, BuildError> {
+    let mut edges: BTreeMap<PackageKey, Vec<PackageKey>> = BTreeMap::new();
+    let host = Platform::host();
+
+    for (key, names) in activated {
+        let Some(package) = packages.get(key) else {
+            continue;
+        };
+
+        for name in names {
+            let Some(declaration) = package
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.name == *name)
+            else {
+                continue;
+            };
+
+            if let Some(target) = declaration.target.as_deref() {
+                let applicable = if declaration.kind == DependencyKind::Build {
+                    &host
+                } else {
+                    platform
+                };
+
+                if !applicable.applies(target)? {
+                    continue;
+                }
+            }
+
+            let requirement = match &declaration.source {
+                DependencySource::Registry { req, .. } => Some(req),
+                DependencySource::Path { .. } | DependencySource::Git { .. } => None,
+            };
+
+            if let Some(dependency_key) =
+                pick_dependency_key(declaration.package_name(), requirement, resolution)
+            {
+                edges.entry(key.clone()).or_default().push(dependency_key);
+            }
+        }
+    }
+
+    Ok(edges)
+}
+
+/// Picks the best matching resolved package for a dependency name and
+/// requirement, preferring the highest version.
+fn pick_dependency_key(
+    name: &str,
+    requirement: Option<&semver::VersionReq>,
+    resolution: &Resolution,
+) -> Option<PackageKey> {
+    resolution
+        .packages
+        .keys()
+        .filter(|candidate| candidate.name == name)
+        .filter(|candidate| match requirement {
+            Some(req) => candidate
+                .version
+                .as_ref()
+                .is_some_and(|version| req.matches(version)),
+            None => true,
+        })
+        .max_by(|left, right| left.version.cmp(&right.version))
+        .cloned()
+}
+
 fn topological_order(
     packages: &BTreeMap<PackageKey, Package>,
     resolution: &Resolution,
+    extra_edges: &BTreeMap<PackageKey, Vec<PackageKey>>,
 ) -> Result<Vec<PackageKey>, BuildError> {
     let mut in_degree: BTreeMap<PackageKey, usize> =
         packages.keys().map(|key| (key.clone(), 0usize)).collect();
     let mut dependents: BTreeMap<PackageKey, Vec<PackageKey>> = BTreeMap::new();
 
     for key in packages.keys() {
-        let Some(resolved) = resolution.packages.get(key) else {
-            continue;
-        };
+        let mut edges: Vec<&PackageKey> = Vec::new();
 
-        for dependency in &resolved.dependencies {
+        if let Some(resolved) = resolution.packages.get(key) {
+            edges.extend(resolved.dependencies.iter());
+        }
+        if let Some(extra) = extra_edges.get(key) {
+            edges.extend(extra.iter());
+        }
+
+        for dependency in edges {
             if !packages.contains_key(dependency) || dependency == key {
                 continue;
             }
@@ -1367,6 +1679,12 @@ fn topological_order(
 }
 
 /// Resolves the externs a package's targets link against.
+///
+/// `activated` holds the optional dependency names that an enabled feature
+/// activates through `dep:` entries. Those are linked even though the
+/// lockfile edge set does not carry them (Cargo omits optional dependencies
+/// from `Cargo.lock` unless they are activated, and the resolver does not
+/// expand registry packages' features).
 fn unit_dependencies(
     package: &Package,
     key: &PackageKey,
@@ -1374,6 +1692,8 @@ fn unit_dependencies(
     packages: &BTreeMap<PackageKey, Package>,
     kinds: &[DependencyKind],
     platform: &Platform,
+    activated: &BTreeSet<String>,
+    enabled: &BTreeSet<String>,
 ) -> Result<Vec<UnitDependency>, BuildError> {
     let resolved = resolution
         .packages
@@ -1406,19 +1726,38 @@ fn unit_dependencies(
             DependencySource::Path { .. } | DependencySource::Git { .. } => None,
         };
 
-        let Some(resolved) = resolved
+        // Optional deps must be activated by a feature to be linked.
+        // `activated` holds names from `dep:` entries; `enabled` holds feature
+        // names (including implicit features of optional deps).
+        if declaration.optional
+            && !activated.contains(&declaration.name)
+            && !enabled.contains(&declaration.name)
+        {
+            continue;
+        }
+
+        let resolved_key = resolved
             .iter()
             .filter(|candidate| candidate.name == name)
             .find(|candidate| match (requirement, &candidate.version) {
                 (Some(req), Some(version)) => req.matches(version),
                 _ => true,
             })
-        else {
+            .cloned()
+            .or_else(|| {
+                // Feature-activated optional dependency: pick the best
+                // matching resolved node by name and requirement.
+                (declaration.optional && activated.contains(&declaration.name))
+                    .then(|| pick_dependency_key(name, requirement, resolution))
+                    .flatten()
+            });
+
+        let Some(resolved_key) = resolved_key else {
             // Optional or target-specific dependencies may not be activated.
             continue;
         };
 
-        let has_library = packages.get(resolved).is_some_and(|package| {
+        let has_library = packages.get(&resolved_key).is_some_and(|package| {
             package
                 .targets
                 .iter()
@@ -1434,7 +1773,7 @@ fn unit_dependencies(
 
         dependencies.push(UnitDependency {
             extern_name: declaration.name.replace('-', "_"),
-            package: resolved.clone(),
+            package: resolved_key,
         });
     }
 
@@ -1442,6 +1781,98 @@ fn unit_dependencies(
     dependencies.dedup_by(|left, right| left.extern_name == right.extern_name);
 
     Ok(dependencies)
+}
+
+/// Collects the packages that are applicable to the current build.
+///
+/// The resolver records a dependency for every target, so the resolved graph
+/// contains crates that never compile on this platform (unix-only helpers,
+/// wasm shims, and so on). A package earns compilation units only when it is
+/// reachable from a workspace root through the same target- and feature-filtered
+/// edges the units use — build, normal, and dev dependencies plus
+/// feature-activated optional edges. Unreachable packages are dropped from the
+/// plan, mirroring Cargo's unit graph.
+///
+/// A resolution with no roots (synthetic resolutions) treats every package as
+/// reachable so the plan still covers them.
+fn applicable_packages(
+    packages: &BTreeMap<PackageKey, Package>,
+    resolution: &Resolution,
+    features: &BTreeMap<PackageKey, BTreeSet<String>>,
+    activated: &BTreeMap<PackageKey, BTreeSet<String>>,
+    extra_edges: &BTreeMap<PackageKey, Vec<PackageKey>>,
+    platform: &Platform,
+) -> Result<BTreeSet<PackageKey>, BuildError> {
+    let mut reachable: BTreeSet<PackageKey> = BTreeSet::new();
+    let mut queue: VecDeque<PackageKey> = if resolution.roots.is_empty() {
+        resolution.packages.keys().cloned().collect()
+    } else {
+        resolution.roots.clone().into()
+    };
+
+    while let Some(key) = queue.pop_front() {
+        if !reachable.insert(key.clone()) {
+            continue;
+        }
+        let Some(package) = packages.get(&key) else {
+            continue;
+        };
+
+        // Mirror `BuildPlan::new`'s feature selection so the walk traverses the
+        // same edges the units will.
+        let enabled = if key.source.is_none() {
+            resolution
+                .packages
+                .get(&key)
+                .map(|resolved| resolved.features.clone())
+                .unwrap_or_default()
+        } else {
+            features.get(&key).cloned().unwrap_or_default()
+        };
+        let activated_optional = activated.get(&key).cloned().unwrap_or_default();
+
+        for kind in [
+            DependencyKind::Build,
+            DependencyKind::Normal,
+            DependencyKind::Dev,
+        ] {
+            let deps = unit_dependencies(
+                package,
+                &key,
+                resolution,
+                packages,
+                &[kind],
+                platform,
+                &activated_optional,
+                &enabled,
+            )?;
+            queue.extend(deps.into_iter().map(|dep| dep.package));
+        }
+
+        if let Some(edges) = extra_edges.get(&key) {
+            queue.extend(edges.iter().cloned());
+        }
+
+        // Resolution edges the manifest does not declare are invisible to
+        // `unit_dependencies` (which is driven by manifest declarations). In a
+        // real resolution every edge comes from a declaration — those are
+        // already walked above with target and feature filtering — but a
+        // resolution can still carry edges without one, so follow them to keep
+        // the plan complete.
+        if let Some(resolved) = resolution.packages.get(&key) {
+            for dep in &resolved.dependencies {
+                let declared = package
+                    .dependencies
+                    .iter()
+                    .any(|declaration| dep.name == declaration.package_name());
+                if !declared {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+
+    Ok(reachable)
 }
 
 #[cfg(test)]

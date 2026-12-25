@@ -28,7 +28,16 @@ impl Workspace {
     /// member of a workspace defined in an ancestor directory, that workspace
     /// is loaded instead.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ManifestError> {
-        let path = discovery::normalize_path(path.as_ref());
+        // Absolute paths everywhere: relative roots leak into build-script
+        // working directories, OUT_DIR paths and target directories, where a
+        // second join against the process cwd corrupts them.
+        let absolute = std::path::absolute(path.as_ref()).map_err(|source| {
+            ManifestError::Io {
+                path: path.as_ref().to_path_buf(),
+                source,
+            }
+        })?;
+        let path = discovery::normalize_path(&absolute);
         let manifest_path = locate_manifest(&path)?;
         let root_manifest = find_workspace_root(&manifest_path)?;
 
@@ -224,12 +233,26 @@ pub fn load_package(path: &Path) -> Result<Package, ManifestError> {
         .to_path_buf();
     let value = read_manifest(&manifest_path)?;
 
+    // Resolve workspace inheritance: when this manifest is a member of a
+    // workspace defined in an ancestor directory, inherit that workspace's
+    // shared `[workspace.package]` metadata and `[workspace.dependencies]`
+    // table, mirroring `Workspace::load`. Standalone manifests (registry
+    // packages) have no workspace ancestor and keep the defaults.
+    let root_manifest = find_workspace_root(&manifest_path)?;
+    let (metadata, workspace_dependencies) = if root_manifest == manifest_path {
+        (PackageMetadata::default(), BTreeMap::new())
+    } else {
+        let root_value = read_manifest(&root_manifest)?;
+        let workspace_table = optional_table(&root_value, "workspace", &root_manifest)?;
+        parse_shared_tables(workspace_table, &root_manifest)?
+    };
+
     parse_package(
         &root,
         &manifest_path,
         &value,
-        &PackageMetadata::default(),
-        &BTreeMap::new(),
+        &metadata,
+        &workspace_dependencies,
     )
 }
 
@@ -391,6 +414,36 @@ fn parse_package(
         .get("links")
         .map(|value| expect_str(value, "package.links", manifest_path).map(str::to_owned))
         .transpose()?;
+    let authors = inherited_list(
+        package.get("authors"),
+        metadata.authors.as_deref(),
+        "package.authors",
+        manifest_path,
+    )?;
+    let description = inherited_string(
+        package.get("description"),
+        metadata.description.as_deref(),
+        "package.description",
+        manifest_path,
+    )?;
+    let homepage = inherited_string(
+        package.get("homepage"),
+        metadata.homepage.as_deref(),
+        "package.homepage",
+        manifest_path,
+    )?;
+    let repository = inherited_string(
+        package.get("repository"),
+        metadata.repository.as_deref(),
+        "package.repository",
+        manifest_path,
+    )?;
+    let documentation = inherited_string(
+        package.get("documentation"),
+        metadata.documentation.as_deref(),
+        "package.documentation",
+        manifest_path,
+    )?;
 
     let dependencies = collect_dependencies(value, workspace_dependencies, manifest_path)?;
     let features = parse_features(value, manifest_path)?;
@@ -402,6 +455,11 @@ fn parse_package(
         edition,
         rust_version,
         license,
+        authors,
+        description,
+        homepage,
+        repository,
+        documentation,
         links,
         root: root.to_path_buf(),
         manifest_path: manifest_path.to_path_buf(),
@@ -907,11 +965,49 @@ fn parse_package_metadata(
         })
         .transpose()?;
 
+    let authors = table
+        .get("authors")
+        .map(|value| string_array(value, "workspace.package.authors", manifest_path))
+        .transpose()?;
+
+    let description = table
+        .get("description")
+        .map(|value| {
+            expect_str(value, "workspace.package.description", manifest_path).map(str::to_owned)
+        })
+        .transpose()?;
+
+    let homepage = table
+        .get("homepage")
+        .map(|value| {
+            expect_str(value, "workspace.package.homepage", manifest_path).map(str::to_owned)
+        })
+        .transpose()?;
+
+    let repository = table
+        .get("repository")
+        .map(|value| {
+            expect_str(value, "workspace.package.repository", manifest_path).map(str::to_owned)
+        })
+        .transpose()?;
+
+    let documentation = table
+        .get("documentation")
+        .map(|value| {
+            expect_str(value, "workspace.package.documentation", manifest_path).map(str::to_owned)
+        })
+        .transpose()?;
+
     Ok(PackageMetadata {
         version,
         edition,
         rust_version,
         license,
+        authors,
+        description,
+        homepage,
+        repository,
+        documentation,
     })
 }
 
@@ -997,6 +1093,26 @@ fn string_list(
     match value {
         Some(value) => string_array(value, field, manifest_path),
         None => Ok(Vec::new()),
+    }
+}
+
+/// Resolves a string-array field that may inherit the workspace value via
+/// `{ workspace = true }`. Omitting the field entirely does not inherit,
+/// matching Cargo.
+fn inherited_list(
+    value: Option<&Value>,
+    workspace_value: Option<&[String]>,
+    field: &str,
+    manifest_path: &Path,
+) -> Result<Vec<String>, ManifestError> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(Value::Table(table))
+            if table.get("workspace").and_then(Value::as_bool) == Some(true) =>
+        {
+            Ok(workspace_value.map_or_else(Vec::new, <[String]>::to_vec))
+        }
+        Some(value) => string_array(value, field, manifest_path),
     }
 }
 

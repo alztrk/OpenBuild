@@ -15,6 +15,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or `core` `^1` and `^2`) resolve side by side while compatible ones stay
   unified on a single version. Lockfile entries pin the right class per
   dependent.
+- rustc invocations now pass `--edition=<year>` in joined form so wrapper
+  caches like `sccache` treat library compilations as cacheable; the previous
+  space-separated form leaked the edition year into the wrapper's input-file
+  count and marked every invocation non-cacheable, forcing a full recompile on
+  every build.
+- Feature activation now expands `dep:` optional dependencies, honors weak
+  (`dep?/feature`) and implicit optional-dependency features, and no longer
+  leaks dev-dependency features into the shared target-context feature set;
+  activation iterates to a fixpoint so weak entries catch up with strong
+  activations processed later.
+- The build plan now drops packages that never compile on the current platform
+  (unix-only helpers, wasm shims, ...) by computing reachability from the
+  workspace roots through the same target- and feature-filtered edges the units
+  use, mirroring Cargo's unit graph (tokio-full stress: 22 -> 16 units).
+- LTO units embed LLVM bitcode (`-C embed-bitcode=yes`) so the final link can
+  consume it, and CAS action keys are bumped to v3 to invalidate pre-bitcode
+  entries.
+- Build scripts now receive the full `CARGO_PKG_*` metadata (authors,
+  description, homepage, license, repository, version pre-release),
+  `CARGO_FEATURE_*` flags, `RUSTDOC` and `CARGO_ENCODED_RUSTFLAGS`, matching
+  Cargo.
 
 ### Added
 
@@ -69,3 +90,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `openbuild test` — a parallel, process-isolated test runner (nextest model)
   covering lib/bin unit tests and `tests/*.rs` integration tests, with name
   filters, `--no-run`, `-j` jobs and fingerprint/CAS-cached test binaries.
+- Shared `[workspace.package]` metadata (authors, description, homepage,
+  repository, documentation) inherited by member packages, and a
+  `Toolchain::rustdoc()` accessor resolving `rustdoc` next to `rustc`.

@@ -1097,8 +1097,12 @@ fn run_unit_job(
         command
             .arg("--crate-name")
             .arg(&unit.crate_name)
-            .arg("--edition")
-            .arg(unit.edition.as_str())
+            // `--edition=<year>` (joined form) rather than `--edition <year>`:
+            // sccache only recognizes the joined form as a value-taking flag,
+            // so the space-separated form leaks the year into its input-file
+            // count and marks the whole invocation "multiple input files" —
+            // i.e. non-cacheable, forcing a full recompile on every build.
+            .arg(format!("--edition={}", unit.edition.as_str()))
             .arg(&unit.src_path)
             .arg("--crate-type")
             .arg(match unit.crate_type {
@@ -1201,7 +1205,13 @@ fn run_unit_job(
         if let Some(lto) = &meta.profile_settings.lto {
             command.arg("-C").arg(format!("lto={lto}"));
         }
-        if !lto_enabled {
+        if lto_enabled {
+            // LTO consumes the bitcode embedded in dependency rlibs. Cargo
+            // requests it explicitly for library units; without it rustc may
+            // ship machine code only and the final link fails with
+            // "Can't find section .llvmbc".
+            command.arg("-C").arg("embed-bitcode=yes");
+        } else {
             // Bitcode is only needed for LTO; skipping it speeds up codegen.
             command.arg("-C").arg("embed-bitcode=no");
         }
@@ -1343,7 +1353,7 @@ fn run_unit_job(
     }
 
     let script_output = if unit.crate_type == CrateType::BuildScript {
-        let output = plan.run_build_script(unit, toolchain, jobserver, &job.dep_metadata)?;
+        let output = plan.run_build_script(unit, toolchain, jobserver, &job.dep_metadata, job.rustflags)?;
         for warning in &output.warnings {
             eprintln!("warning({}): {warning}", unit.package.name);
         }

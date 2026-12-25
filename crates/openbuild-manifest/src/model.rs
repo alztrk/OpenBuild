@@ -215,6 +215,16 @@ pub struct PackageMetadata {
     pub rust_version: Option<String>,
     /// Shared license expression.
     pub license: Option<String>,
+    /// Shared authors.
+    pub authors: Option<Vec<String>>,
+    /// Shared description.
+    pub description: Option<String>,
+    /// Shared homepage.
+    pub homepage: Option<String>,
+    /// Shared repository.
+    pub repository: Option<String>,
+    /// Shared documentation site.
+    pub documentation: Option<String>,
 }
 
 /// A loaded package.
@@ -230,6 +240,16 @@ pub struct Package {
     pub rust_version: Option<String>,
     /// License expression.
     pub license: Option<String>,
+    /// Authors declared via `package.authors`.
+    pub authors: Vec<String>,
+    /// Description declared via `package.description`.
+    pub description: Option<String>,
+    /// Homepage declared via `package.homepage`.
+    pub homepage: Option<String>,
+    /// Repository declared via `package.repository`.
+    pub repository: Option<String>,
+    /// Documentation site declared via `package.documentation`.
+    pub documentation: Option<String>,
     /// Native library name declared via `package.links`, if any.
     pub links: Option<String>,
     /// Directory containing the package manifest.
@@ -255,6 +275,11 @@ impl Package {
             edition: Edition::default(),
             rust_version: None,
             license: None,
+            authors: Vec::new(),
+            description: None,
+            homepage: None,
+            repository: None,
+            documentation: None,
             links: None,
             root: PathBuf::new(),
             manifest_path: PathBuf::new(),

@@ -63,7 +63,27 @@ impl Toolchain {
             Some(path) => path.clone(),
             None => find_rustc_in_path()?,
         };
-        let verbose = run_rustc(&initial_rustc, &["-vV"])?;
+        // `rustc -vV` (version/host) and `rustc --print sysroot --print cfg`
+        // (sysroot/cfg) are independent queries. Running them concurrently
+        // halves discovery's wall time, which otherwise dominates the prepare
+        // phase of warm builds.
+        let (verbose, combined) = std::thread::scope(|scope| {
+            let version_handle = scope.spawn(|| run_rustc(&initial_rustc, &["-vV"]));
+            let sysroot_handle = scope.spawn(|| {
+                run_rustc(&initial_rustc, &["--print", "sysroot", "--print", "cfg"])
+            });
+            (version_handle.join(), sysroot_handle.join())
+        });
+        let verbose = verbose.unwrap_or_else(|_| {
+            Err(ToolchainError::InvalidOutput {
+                output: "toolchain version query panicked".to_owned(),
+            })
+        })?;
+        let combined = combined.unwrap_or_else(|_| {
+            Err(ToolchainError::InvalidOutput {
+                output: "toolchain sysroot query panicked".to_owned(),
+            })
+        })?;
 
         let field = |name: &str| {
             verbose
@@ -79,7 +99,6 @@ impl Toolchain {
 
         let version = field("release: ")?;
         let host = field("host: ")?;
-        let combined = run_rustc(&initial_rustc, &["--print", "sysroot", "--print", "cfg"])?;
         let mut lines = combined.lines();
         let sysroot_line = lines
             .next()

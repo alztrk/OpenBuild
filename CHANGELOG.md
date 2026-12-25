@@ -93,3 +93,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Shared `[workspace.package]` metadata (authors, description, homepage,
   repository, documentation) inherited by member packages, and a
   `Toolchain::rustdoc()` accessor resolving `rustdoc` next to `rustc`.
+
+### Changed
+
+- Toolchain discovery now queries `rustc -vV` and `rustc --print sysroot
+  --print cfg` concurrently (`std::thread::scope`) instead of sequentially.
+  The two spawns dominated the prepare phase of warm builds; running them in
+  parallel halves discovery's wall time and cuts a no-op `openbuild build`
+  on an 18-crate tree from ~117ms to ~85ms in-process, closing most of the
+  remaining gap with Cargo's ~117ms no-op build.

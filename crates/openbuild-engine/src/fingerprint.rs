@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use blake3::Hasher;
 use openbuild_buildscript::BuildScriptOutput;
@@ -18,25 +19,100 @@ use crate::{CrateType, Unit};
 /// `-C extra-filename`.
 const SHORT_HASH_LEN: usize = 16;
 
-/// Per-build memoization cache for file and directory content hashes.
+/// Persisted identity + hash of a file, so unchanged files are not re-read
+/// and re-hashed on the next build.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedHash {
+    len: u64,
+    modified: Option<u64>,
+    hash: String,
+}
+
+#[derive(Debug, Default)]
+struct HashState {
+    entries: HashMap<PathBuf, String>,
+    persisted: HashMap<String, PersistedHash>,
+}
+
+/// Per-build memoization cache for file and directory content hashes, with
+/// optional disk backing that survives across builds.
 #[derive(Debug, Default)]
 pub(crate) struct HashCache {
-    entries: Mutex<HashMap<PathBuf, String>>,
+    state: Mutex<HashState>,
+    disk_path: Option<PathBuf>,
+    dirty: AtomicBool,
 }
 
 impl HashCache {
+    /// Creates a cache backed by `path`; entries are tagged with the file's
+    /// length and mtime so modified files are always re-hashed.
+    pub(crate) fn with_disk(path: &Path) -> Self {
+        let persisted = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<HashMap<String, PersistedHash>>(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            state: Mutex::new(HashState {
+                entries: HashMap::new(),
+                persisted,
+            }),
+            disk_path: Some(path.to_path_buf()),
+            dirty: AtomicBool::new(false),
+        }
+    }
+
     /// Returns the cached BLAKE3 hash of `path`, computing it on first access.
     pub(crate) fn hash_path(&self, path: &Path) -> io::Result<String> {
-        if let Some(existing) = self.entries.lock().expect("hash cache").get(path).cloned() {
-            return Ok(existing);
+        let key = path.to_string_lossy().into_owned();
+        let stamp = FileStamp::of(path).filter(|stamp| stamp.modified.is_some());
+        {
+            let state = self.state.lock().expect("hash cache");
+            if let Some(existing) = state.entries.get(path) {
+                return Ok(existing.clone());
+            }
+            if let Some(stamp) = &stamp
+                && let Some(persisted) = state.persisted.get(&key)
+                && persisted.len == stamp.len
+                && persisted.modified == stamp.modified
+            {
+                return Ok(persisted.hash.clone());
+            }
         }
-
         let computed = hash_path(path)?;
-        self.entries
-            .lock()
-            .expect("hash cache")
-            .insert(path.to_path_buf(), computed.clone());
+        {
+            let mut state = self.state.lock().expect("hash cache");
+            state.entries.insert(path.to_path_buf(), computed.clone());
+            if let Some(stamp) = stamp {
+                state.persisted.insert(
+                    key,
+                    PersistedHash {
+                        len: stamp.len,
+                        modified: stamp.modified,
+                        hash: computed.clone(),
+                    },
+                );
+                self.dirty.store(true, Ordering::Relaxed);
+            }
+        }
         Ok(computed)
+    }
+
+    /// Writes the disk-backed entries when the cache changed.
+    pub(crate) fn save(&self) {
+        let Some(path) = &self.disk_path else {
+            return;
+        };
+        if !self.dirty.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let encoded = serde_json::to_vec(&self.state.lock().expect("hash cache").persisted);
+        let Ok(encoded) = encoded else {
+            return;
+        };
+        let temp = path.with_extension(format!("json.tmp{}", std::process::id()));
+        if fs::write(&temp, encoded).is_ok() {
+            let _ = fs::rename(&temp, path);
+        }
     }
 }
 
@@ -810,5 +886,39 @@ C:\\proj\\src\\main.rs:\n";
         assert!(inputs_confined_to_root(&generated, &[root, out]));
         assert!(!inputs_confined_to_root(&escaped, &[root, out]));
         assert!(!inputs_confined_to_root(&BTreeMap::new(), &[root]));
+    }
+
+    #[test]
+    fn disk_backed_hash_cache_reuses_unchanged_files() {
+        let dir = tempdir().expect("temp dir");
+        let src = dir.path().join("main.rs");
+        let cache_path = dir.path().join("hash-cache.json");
+        fs::write(&src, "fn main() {}").expect("write src");
+
+        let first = {
+            let cache = HashCache::with_disk(&cache_path);
+            let hash = cache.hash_path(&src).expect("hash");
+            cache.save();
+            hash
+        };
+
+        // A fresh process reloads the persisted stamp and skips re-reading.
+        let second = {
+            let cache = HashCache::with_disk(&cache_path);
+            let hash = cache.hash_path(&src).expect("hash");
+            cache.save();
+            hash
+        };
+        assert_eq!(first, second);
+
+        fs::write(&src, "fn main() { work(); }").expect("modify src");
+        let third = {
+            let cache = HashCache::with_disk(&cache_path);
+            let hash = cache.hash_path(&src).expect("hash");
+            cache.save();
+            hash
+        };
+        assert_ne!(first, third);
+        assert_eq!(third, hash_path(&src).expect("fresh hash"));
     }
 }

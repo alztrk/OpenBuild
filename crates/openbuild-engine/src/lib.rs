@@ -430,7 +430,12 @@ impl BuildPlan {
         target_dir: impl Into<PathBuf>,
         platform: &Platform,
     ) -> Result<Self, BuildError> {
+        let plan_trace = std::env::var_os("OPENBUILD_TRACE").is_some();
+        let plan_clock = std::time::Instant::now();
         let packages = load_packages(workspace, resolution, platform)?;
+        if std::env::var_os("OPENBUILD_TRACE").is_some() {
+            eprintln!("[trace] plan.load_packages: {:?}", plan_clock.elapsed());
+        }
 
         for key in resolution.packages.keys() {
             if key.version.is_none() || !packages.contains_key(key) {
@@ -461,6 +466,9 @@ impl BuildPlan {
         let (features, activated) = feature_sets(&packages, resolution, platform)?;
         let extra_edges = activated_edges(&packages, resolution, &activated, platform)?;
         let order = topological_order(&packages, resolution, &extra_edges)?;
+        if plan_trace {
+            eprintln!("[trace] plan.features+order: {:?}", plan_clock.elapsed());
+        }
         // The resolved graph records a dependency for every target, so it also
         // holds crates that never compile here (unix-only helpers, wasm shims,
         // ...). Only packages reachable from a root through the same
@@ -496,6 +504,9 @@ impl BuildPlan {
         } else {
             resolution.roots.iter().cloned().collect()
         };
+        if plan_trace {
+            eprintln!("[trace] plan.graphs: {:?}", plan_clock.elapsed());
+        }
         let bin_dir = target_dir.join(profile.directory());
         let mut units = Vec::new();
 
@@ -1226,8 +1237,7 @@ fn load_packages(
                 package: key.to_string(),
                 pool: config.source_pool(),
             })?;
-        let package = openbuild_manifest::load_package(&directory)?;
-
+        let package = load_registry_package(&directory, checksum, &config.home)?;
         packages.insert(key.clone(), package);
     }
 
@@ -1239,6 +1249,38 @@ fn load_packages(
     let _ = platform; // Suppress unused warning for now
 
     Ok(packages)
+}
+
+/// Loads a registry package manifest, caching the parsed package under
+/// `<home>/cache/manifests/<checksum>.json`. The checksum keys immutable
+/// `.crate` contents, so the cache entry never goes stale.
+fn load_registry_package(
+    directory: &Path,
+    checksum: &str,
+    home: &Path,
+) -> Result<Package, BuildError> {
+    let cache_path = home
+        .join("cache")
+        .join("manifests")
+        .join(format!("{checksum}.json"));
+    if let Ok(bytes) = std::fs::read(&cache_path)
+        && let Ok(mut package) = serde_json::from_slice::<Package>(&bytes)
+    {
+        package.root = directory.to_path_buf();
+        package.manifest_path = directory.join("Cargo.toml");
+        return Ok(package);
+    }
+    let package = openbuild_manifest::load_package(directory)?;
+    if let Ok(encoded) = serde_json::to_vec(&package) {
+        if let Some(parent) = cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let temp = cache_path.with_extension(format!("json.tmp{}", std::process::id()));
+        if std::fs::write(&temp, encoded).is_ok() {
+            let _ = std::fs::rename(&temp, &cache_path);
+        }
+    }
+    Ok(package)
 }
 
 /// Loads a Git package from the checkout `openbuild fetch` materialized.

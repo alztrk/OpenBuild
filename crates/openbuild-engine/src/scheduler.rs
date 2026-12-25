@@ -147,7 +147,7 @@ pub(crate) fn execute_plan(
     let jobs = jobs.max(1);
     let jobserver = jobserver::Client::new(jobs).ok();
     let cas = Cas::new(PkgConfig::from_env().home.join("cache").join("cas"));
-    let hash_cache = HashCache::default();
+    let hash_cache = HashCache::with_disk(&fp_dir.join("hash-cache.json"));
     let trace_started = std::time::Instant::now();
     let trace_on = std::env::var_os("OPENBUILD_TRACE").is_some();
 
@@ -627,6 +627,7 @@ pub(crate) fn execute_plan(
     })?;
 
     save_durations(&fp_dir, &metas, &measured);
+    hash_cache.save();
     if std::env::var_os("OPENBUILD_TRACE").is_some() {
         eprintln!("[trace] scheduler: {:?}", trace_started.elapsed());
     }
@@ -852,7 +853,12 @@ fn build_unit_metas(
     toolchain: &Toolchain,
     hash_cache: &HashCache,
 ) -> Result<Vec<UnitMeta>, BuildError> {
+    let meta_trace = std::env::var_os("OPENBUILD_TRACE").is_some();
+    let meta_clock = std::time::Instant::now();
     let toolchain_fp = toolchain.fingerprint();
+    if meta_trace {
+        eprintln!("[trace] um.toolchain_fp: {:?}", meta_clock.elapsed());
+    }
     let count = plan.units.len();
     // Libraries can exist twice for one package: once for the target graph
     // and once for the build graph (build-override profile). Dependents
@@ -979,6 +985,7 @@ fn build_unit_metas(
     }
 
     let mut unit_hashes: Vec<String> = Vec::with_capacity(count);
+    let um_phase = std::time::Instant::now();
     for index in 0..count {
         let unit = &plan.units[index];
         let mode_tag = match unit_modes[index] {
@@ -1003,6 +1010,10 @@ fn build_unit_metas(
         unit_hashes.push(unit_hash);
     }
 
+    if meta_trace {
+        eprintln!("[trace] um.unit_hashes: {:?}", um_phase.elapsed());
+    }
+    let um_weights = std::time::Instant::now();
     // Schedule order: bottom-level of a critical-path heuristic, weighted by
     // the duration each unit took on earlier builds (persisted in
     // `durations.json` next to the fingerprints). Units without history fall
@@ -1036,8 +1047,13 @@ fn build_unit_metas(
         priority[index] = weights[index] + max_child + role_bonus;
     }
 
+    if meta_trace {
+        eprintln!("[trace] um.weights: {:?}", um_weights.elapsed());
+    }
+    let um_metas = std::time::Instant::now();
     let mut source_ids: BTreeMap<PackageKey, String> = BTreeMap::new();
     let mut metas = Vec::with_capacity(count);
+    let mut cas_time = std::time::Duration::ZERO;
 
     for index in 0..count {
         let unit = &plan.units[index];
@@ -1045,6 +1061,7 @@ fn build_unit_metas(
         let unit_hash = unit_hashes[index].clone();
 
         let is_local = unit.package.source.is_none();
+        let cas_started = std::time::Instant::now();
         let cas_eligible = effective_mode == BuildMode::Build
             && matches!(
                 unit.crate_type,
@@ -1074,6 +1091,7 @@ fn build_unit_metas(
         } else {
             None
         };
+        cas_time += cas_started.elapsed();
 
         let dep_info_path = deps_dir.join(format!("{}-{unit_hash}.d", unit.crate_name));
         let fingerprint_path = fp_dir.join(format!("{}-{unit_hash}.json", unit.crate_name));
@@ -1099,6 +1117,13 @@ fn build_unit_metas(
         });
     }
 
+    if meta_trace {
+        eprintln!(
+            "[trace] um.metas: {:?} (cas_source_id: {:?})",
+            um_metas.elapsed(),
+            cas_time
+        );
+    }
     Ok(metas)
 }
 

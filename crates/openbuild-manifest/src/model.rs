@@ -10,7 +10,19 @@ use std::path::PathBuf;
 use semver::{Version, VersionReq};
 
 /// Rust edition of a package.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum Edition {
     /// Edition 2015, the default when the manifest omits it.
     #[default]
@@ -97,7 +109,9 @@ impl Resolver {
 }
 
 /// Kind of build target declared by a package.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum TargetKind {
     /// Library target.
     Lib,
@@ -116,7 +130,7 @@ pub enum TargetKind {
 }
 
 /// A build target of a package.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     /// Target name.
     pub name: String,
@@ -127,7 +141,9 @@ pub struct Target {
 }
 
 /// Kind of dependency edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum DependencyKind {
     /// Regular dependency.
     Normal,
@@ -150,7 +166,7 @@ impl DependencyKind {
 }
 
 /// Where a dependency comes from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DependencySource {
     /// A registry package.
     Registry {
@@ -174,7 +190,7 @@ pub enum DependencySource {
 }
 
 /// A single dependency declaration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Dependency {
     /// Name the dependency is referred to by (it may be renamed).
     pub name: String,
@@ -228,7 +244,7 @@ pub struct PackageMetadata {
 }
 
 /// A loaded package.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Package {
     /// Package name.
     pub name: String,

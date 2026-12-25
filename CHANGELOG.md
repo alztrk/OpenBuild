@@ -86,6 +86,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dependents, falling back to a source-size estimate on cold builds. Heavy
   crates such as `windows` now start in the first wave instead of waiting
   behind alphabetically earlier small crates.
+- Warm builds are faster to start: parsed registry manifests are cached
+  under `~/.openbuild/cache/manifests/<checksum>.json` (keyed by the
+  immutable `.crate` checksum), and `hash-cache.json` beside the
+  fingerprints remembers file hashes tagged with length and mtime so
+  unchanged sources are not re-read for the CAS source identity. A no-op
+  release build of OpenTaskbar dropped from ~0.9 s to ~0.5 s, ahead of
+  Cargo's ~0.6 s.
+- `scripts/bench.py` is the Cargo-vs-OpenBuild benchmark kit: cold, warm
+  no-op, warm single-file touch, and second-worktree scenarios with a
+  markdown table and optional JSON report.
 
 ### Added
 

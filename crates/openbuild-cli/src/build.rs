@@ -78,7 +78,17 @@ pub fn run_check(args: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
 
     let summary = format!(
-        "check: {} units ({} compiled, {} cached) in {:.2?}",\n        report.total(),\n        report.compiled,\n        report.cached,\n        started.elapsed()\n    );\n    if format == MessageFormat::Json {\n        eprintln!("{summary}");\n    } else {\n        println!("{summary}");\n    }
+        "check: {} units ({} compiled, {} cached) in {:.2?}",
+        report.total(),
+        report.compiled,
+        report.cached,
+        started.elapsed()
+    );
+    if format == MessageFormat::Json {
+        eprintln!("{summary}");
+    } else {
+        println!("{summary}");
+    }
 
     Ok(())
 }
@@ -99,7 +109,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
 
     let summary = format!(
-        "build: {} units ({} compiled, {} cached) in {:.2?}",\n        report.total(),\n        report.compiled,\n        report.cached,\n        started.elapsed()\n    );\n    if format == MessageFormat::Json {\n        eprintln!("{summary}");\n    } else {\n        println!("{summary}");\n    }
+        "build: {} units ({} compiled, {} cached) in {:.2?}",
+        report.total(),
+        report.compiled,
+        report.cached,
+        started.elapsed()
+    );
+    if format == MessageFormat::Json {
+        eprintln!("{summary}");
+    } else {
+        println!("{summary}");
+    }
 
     Ok(())
 }

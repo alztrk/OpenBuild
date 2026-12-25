@@ -23,8 +23,7 @@ openbuild-resolve.workspace = true
 openbuild-test.workspace = true
 openbuild-toolchain.workspace = true
 
-serde_json.workspace = true
-
-[dev-dependencies]
 semver.workspace = true
+serde_json.workspace = true
+toml_edit.workspace = true
 tempfile.workspace = true

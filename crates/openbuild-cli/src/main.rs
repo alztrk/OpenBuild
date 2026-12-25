@@ -1,5 +1,6 @@
 //! The `openbuild` command-line interface.
 
+mod add;
 mod build;
 mod clean;
 mod doctor;
@@ -7,11 +8,16 @@ mod fetch;
 mod gc;
 mod ide;
 mod init;
+mod lockops;
 mod metadata;
+mod new;
+mod remove;
 mod run;
+mod scaffold;
 mod test;
 mod timings;
 mod tree;
+mod update;
 
 use std::process::ExitCode;
 
@@ -23,6 +29,10 @@ Usage: openbuild [COMMAND] [OPTIONS]
 
 Commands:
   init      Create a new OpenBuild project
+  new       Create a new OpenBuild project package
+  add       Add dependencies to a package manifest
+  remove    Remove dependencies from a package manifest
+  update    Update the lockfile to the latest matching versions
   tree      Display the dependency tree
   fetch     Resolve and download dependencies
   build     Compile the workspace
@@ -61,6 +71,10 @@ fn main() -> ExitCode {
         Some("clean") => finish(clean::run(&args[1..])),
         Some("gc") => finish(gc::run(&args[1..])),
         Some("init") => finish(init::run(&args[1..])),
+        Some("new") => finish(new::run(&args[1..])),
+        Some("add") => finish(add::run(&args[1..])),
+        Some("remove") => finish(remove::run(&args[1..])),
+        Some("update") => finish(update::run(&args[1..])),
         Some("timings") => finish(timings::run(&args[1..])),
         Some("doctor") => finish(doctor::run(&args[1..])),
         Some("metadata") => finish(metadata::run(&args[1..])),

@@ -48,6 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and global AC/CAS garbage collection (`Cas::gc` and `openbuild gc
   --max-size --max-age --dry-run`).
 - Phase 5 daily-driver CLI: `openbuild init` (new project scaffolding),
+- package management: `openbuild new` (scaffold a new package directory),
+  `openbuild add` (add registry dependencies to any manifest section with
+  `@`-requirements, features, `--dev` / `--build` / `--target` tables, picking
+  the latest compatible version and refreshing the lockfile),
+  `openbuild remove` (format-preserving removal across normal/dev/build and
+  `target.*` tables with lockfile refresh) and `openbuild update` (re-resolve
+  the whole lockfile, or bump only the named registry packages in place).
   `openbuild timings` (prepare/plan/build phase report), `openbuild doctor`
   (workspace, toolchain, resolution and CAS diagnostics) and
   `openbuild test` — a parallel, process-isolated test runner (nextest model)

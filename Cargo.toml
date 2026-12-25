@@ -28,6 +28,7 @@ cfg-expr = { version = "0.20", features = ["targets"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 gix = { version = "0.84", default-features = false, features = [
     "blocking-network-client",
+    "blocking-http-transport-reqwest-rust-tls",
     "revision",
     "sha1",
 ] }
@@ -41,6 +42,7 @@ tame-index = "0.28"
 tar = "0.4"
 thiserror = "2"
 toml = "0.8"
+toml_edit = "0.22"
 ureq = "3"
 tempfile = "3"
 

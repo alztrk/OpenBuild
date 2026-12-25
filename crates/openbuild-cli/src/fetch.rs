@@ -3,13 +3,11 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use crate::lockops::{platform_from_args, resolve_and_write_lockfile};
 use openbuild_manifest::{Lockfile, Workspace};
 use openbuild_pkg::{
     CrateDownload, GitProvider, GitReference, GitSpec, GixGitProvider, PkgConfig, SourcePool,
-    SparseIndex, UreqTransport, ensure_crates, parse_partial_version, sha256_hex,
-};
-use openbuild_resolve::{
-    Platform, RegistryOptions, compose_lockfile, registry_requirements, resolve, resolve_registry,
+    UreqTransport, ensure_crates, sha256_hex,
 };
 
 /// Usage text of the `fetch` subcommand.
@@ -61,11 +59,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let options = parse_args(args)?;
     let workspace = Workspace::load(&options.manifest_path).map_err(|error| error.to_string())?;
-    let platform = match options.target.as_deref() {
-        Some(triple) => Platform::from_triple(triple),
-        None => Ok(Platform::host()),
-    }
-    .map_err(|error| error.to_string())?;
+    let platform = platform_from_args(options.target.as_deref())?;
 
     let offline = options.offline || options.frozen;
     let locked = options.locked || options.frozen;
@@ -85,7 +79,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             ));
         }
         None => (
-            resolve_and_lock(&workspace, &platform, &config, offline)?,
+            resolve_and_write_lockfile(&workspace, &platform, &config, offline)?,
             Vec::new(),
         ),
     };
@@ -147,62 +141,6 @@ fn ensure_git(specs: &[GitSpec], config: &PkgConfig, offline: bool) -> Result<us
     }
 
     Ok(materialized)
-}
-
-/// Resolves registry dependencies from the sparse index and writes
-/// `openbuild.lock` next to the workspace manifest.
-fn resolve_and_lock(
-    workspace: &Workspace,
-    platform: &Platform,
-    config: &PkgConfig,
-    offline: bool,
-) -> Result<Vec<CrateDownload>, String> {
-    let requirements =
-        registry_requirements(workspace, platform).map_err(|error| error.to_string())?;
-
-    let index = SparseIndex::new(config, Box::new(UreqTransport::new()), offline)
-        .map_err(|error| error.to_string())?;
-
-    let mut options = RegistryOptions::new(platform.clone());
-    if workspace.resolver.msrv_aware()
-        && let Some(msrv) = workspace
-            .package
-            .rust_version
-            .as_deref()
-            .and_then(parse_partial_version)
-    {
-        options = options.with_rust_version(msrv);
-    }
-
-    let resolution =
-        resolve_registry(&index, &requirements, &options).map_err(|error| error.to_string())?;
-
-    if !resolution.packages.is_empty() {
-        let local = resolve(workspace, platform).map_err(|error| error.to_string())?;
-        let lockfile = compose_lockfile(&local, &resolution, &config.registry_source());
-        let path = workspace.root.join("openbuild.lock");
-        lockfile.write(&path).map_err(|error| error.to_string())?;
-        println!("wrote {}", path.display());
-    }
-
-    resolution
-        .packages
-        .iter()
-        .map(|package| {
-            let checksum = package.checksum.clone().ok_or_else(|| {
-                format!(
-                    "`{} {}` has no checksum in the index",
-                    package.name, package.version
-                )
-            })?;
-
-            Ok(CrateDownload {
-                name: package.name.clone(),
-                version: package.version.clone(),
-                checksum,
-            })
-        })
-        .collect()
 }
 
 /// Registry archives and Git checkouts recorded in a lockfile.

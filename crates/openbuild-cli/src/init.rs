@@ -1,6 +1,8 @@
 //! The `init` subcommand.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::scaffold::{Scaffold, create_project};
 
 /// Usage text of the `init` subcommand.
 pub const USAGE: &str = "\
@@ -40,6 +42,32 @@ impl Default for InitOptions {
     }
 }
 
+impl InitOptions {
+    /// Names the new package, derived from the directory when not given.
+    fn derive_name(&self) -> String {
+        self.name
+            .clone()
+            .unwrap_or_else(|| fs_name(&self.manifest_path).unwrap_or_else(|| "project".to_owned()))
+    }
+
+    /// Builds the scaffolding values, filling in defaults.
+    fn scaffold(&self) -> Scaffold {
+        Scaffold {
+            name: self.derive_name(),
+            version: self.version.clone().unwrap_or_else(|| "0.1.0".to_owned()),
+            edition: self.edition.clone().unwrap_or_else(|| "2021".to_owned()),
+            license: self
+                .license
+                .clone()
+                .unwrap_or_else(|| "MIT OR Apache-2.0".to_owned()),
+            rust_version: self
+                .rust_version
+                .clone()
+                .unwrap_or_else(|| "1.91".to_owned()),
+        }
+    }
+}
+
 /// Runs the `init` subcommand.
 pub fn run(args: &[String]) -> Result<(), String> {
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
@@ -48,61 +76,32 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let options = parse_args(args)?;
-    let manifest_file = options.manifest_path.join("Cargo.toml");
+    let scaffold = options.scaffold();
 
     // Create the project directory if it doesn't exist
     std::fs::create_dir_all(&options.manifest_path)
         .map_err(|error| format!("failed to create directory: {error}"))?;
 
-    // Use derived name if not provided
-    let name = options.name.as_deref().unwrap_or_else(|| {
-        options
-            .manifest_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("project")
-    });
-
-    // Write Cargo.toml with explicit values (not workspace syntax, since this is a new project)
-    let cargo_toml = format!(
-        "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"{edition}\"\nlicense = \"{license}\"\nrust-version = \"{rust_version}\"\n\n[lints]\nworkspace = true\n",
-        name = name,
-        version = options.version.as_deref().unwrap_or("0.1.0"),
-        edition = options.edition.as_deref().unwrap_or("2021"),
-        license = options.license.as_deref().unwrap_or("MIT OR Apache-2.0"),
-        rust_version = options.rust_version.as_deref().unwrap_or("1.91"),
-    );
-
-    std::fs::write(&manifest_file, cargo_toml)
-        .map_err(|error| format!("failed to write Cargo.toml: {error}"))?;
-
-    // Create default directory structure
-    let src_dir = options.manifest_path.join("src");
-    let main_path = src_dir.join("main.rs");
-    std::fs::create_dir_all(&src_dir)
-        .map_err(|error| format!("failed to create src dir: {error}"))?;
-    std::fs::write(&main_path, "fn main() {\n}\n")
-        .map_err(|error| format!("failed to write main.rs: {error}"))?;
-
     println!(
         "init: created new OpenBuild project at {}",
         options.manifest_path.display()
     );
-    println!("  name: {name}");
-    println!(
-        "  version: {}",
-        options.version.as_deref().unwrap_or("0.1.0")
-    );
-    println!(
-        "  edition: {}",
-        options.edition.as_deref().unwrap_or("2021")
-    );
-    println!(
-        "  license: {}",
-        options.license.as_deref().unwrap_or("MIT OR Apache-2.0")
-    );
+
+    create_project(&options.manifest_path, &scaffold)?;
+
+    println!("  name: {}", scaffold.name);
+    println!("  version: {}", scaffold.version);
+    println!("  edition: {}", scaffold.edition);
+    println!("  license: {}", scaffold.license);
 
     Ok(())
+}
+
+/// Final path component, for deriving package names.
+pub(crate) fn fs_name(path: &Path) -> Option<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
 }
 
 fn parse_args(args: &[String]) -> Result<InitOptions, String> {

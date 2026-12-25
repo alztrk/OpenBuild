@@ -148,6 +148,8 @@ pub(crate) fn execute_plan(
     let jobserver = jobserver::Client::new(jobs).ok();
     let cas = Cas::new(PkgConfig::from_env().home.join("cache").join("cas"));
     let hash_cache = HashCache::default();
+    let trace_started = std::time::Instant::now();
+    let trace_on = std::env::var_os("OPENBUILD_TRACE").is_some();
 
     let metas = build_unit_metas(
         plan,
@@ -158,6 +160,9 @@ pub(crate) fn execute_plan(
         toolchain,
         &hash_cache,
     )?;
+    if std::env::var_os("OPENBUILD_TRACE").is_some() {
+        eprintln!("[trace] build_unit_metas: {:?}", trace_started.elapsed());
+    }
     let count = plan.units.len();
     if count == 0 {
         return Ok(BuildReport {
@@ -498,12 +503,25 @@ pub(crate) fn execute_plan(
 
                 states[index] = UnitState::Running;
                 in_flight += 1;
+                if trace_on {
+                    eprintln!(
+                        "TRACE	start	{}	{}	{}",
+                        index,
+                        unit.crate_name,
+                        trace_started.elapsed().as_millis()
+                    );
+                }
 
                 let tx_worker = tx.clone();
                 let jobserver_ref = jobserver.as_ref();
                 let cas_ref = &cas;
                 let hash_cache_ref = &hash_cache;
                 scope.spawn(move || {
+                    // Hold one jobserver token while the unit compiles, like
+                    // Cargo: nested parallelism (rustc codegen threads, C
+                    // compilers in build scripts) may only use the tokens
+                    // left over by the running units.
+                    let _token = jobserver_ref.and_then(|server| server.acquire().ok());
                     let result = run_unit_job(
                         plan,
                         toolchain,
@@ -556,6 +574,19 @@ pub(crate) fn execute_plan(
                 WorkerEvent::Finished { index, result } => {
                     in_flight -= 1;
                     let outcome = (*result)?;
+                    if trace_on {
+                        eprintln!(
+                            "TRACE	end	{}	{}	{}	{}",
+                            index,
+                            plan.units[index].crate_name,
+                            trace_started.elapsed().as_millis(),
+                            if outcome.rebuilt {
+                                "compiled"
+                            } else {
+                                "cached"
+                            }
+                        );
+                    }
                     states[index] = UnitState::Done;
                     rebuilt_flags[index] = outcome.rebuilt;
                     if outcome.rebuilt {
@@ -589,6 +620,9 @@ pub(crate) fn execute_plan(
         }
     })?;
 
+    if std::env::var_os("OPENBUILD_TRACE").is_some() {
+        eprintln!("[trace] scheduler: {:?}", trace_started.elapsed());
+    }
     Ok(BuildReport {
         compiled: compiled_count,
         cached: cached_count,
@@ -869,6 +903,9 @@ fn build_unit_metas(
             unit.crate_type,
             &plan.profiles,
             unit.in_build_graph,
+            &unit.package.name,
+            &crate::package_version(&unit.package),
+            plan.roots.contains(&unit.package),
         ));
 
         let mut deps = Vec::new();
@@ -1395,15 +1432,24 @@ fn run_unit_job(
             .lto
             .as_deref()
             .is_some_and(|lto| !matches!(lto, "off" | "false" | "no"));
-        if let Some(lto) = &meta.profile_settings.lto {
-            command.arg("-C").arg(format!("lto={lto}"));
-        }
         if lto_enabled {
-            // LTO consumes the bitcode embedded in dependency rlibs. Cargo
-            // requests it explicitly for library units; without it rustc may
-            // ship machine code only and the final link fails with
-            // "Can't find section .llvmbc".
-            command.arg("-C").arg("embed-bitcode=yes");
+            // Mirror Cargo: library rlibs are compiled to LLVM bitcode for
+            // link-time optimization (which skips machine-code generation, so
+            // the final link does the optimization work once), final binaries
+            // run `-C lto=<value>`, and proc-macros / build scripts are never
+            // LTO inputs.
+            match unit.crate_type {
+                CrateType::Lib => {
+                    command.arg("-C").arg("linker-plugin-lto");
+                }
+                CrateType::Bin | CrateType::Test => {
+                    let lto = meta.profile_settings.lto.as_deref().unwrap_or("thin");
+                    command.arg("-C").arg(format!("lto={lto}"));
+                }
+                CrateType::ProcMacro | CrateType::BuildScript => {
+                    command.arg("-C").arg("embed-bitcode=no");
+                }
+            }
         } else {
             // Bitcode is only needed for LTO; skipping it speeds up codegen.
             command.arg("-C").arg("embed-bitcode=no");

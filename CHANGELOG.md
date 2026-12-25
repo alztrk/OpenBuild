@@ -45,6 +45,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   description, homepage, license, repository, version pre-release),
   `CARGO_FEATURE_*` flags, `RUSTDOC` and `CARGO_ENCODED_RUSTFLAGS`, matching
   Cargo.
+- A package needed by both the target graph and the build graph now compiles
+  once per graph, like Cargo: the build-graph unit uses the `build-override`
+  profile (which clears `lto`, so its rlib carries no bitcode) while target
+  dependents link the regular-profile unit. Previously a single
+  build-override unit was shared, so LTO binaries could hit the
+  "Can't find section .llvmbc" error, and dependency packages' `[[bin]]`
+  targets were compiled even though Cargo builds only workspace members'
+  binaries.
+- `openbuild test --doc` runs library doctests through `rustdoc --test`.
+- `openbuild clippy` lints workspace members through `clippy-driver`
+  (dependencies compile with plain rustc, like Cargo clippy) and
+  `openbuild fmt [--check]` formats member sources with `rustfmt`.
+- `openbuild check --message-format=json` prints Cargo-compatible
+  `compiler-message` JSON lines for rust-analyzer flycheck, keeping the
+  summary line on standard error in JSON mode.
+- Build profiles honor `[profile.<name>.package.<spec>]` overrides with
+  Cargo's precedence: a named spec applies to any package (workspace members
+  included), `package."*"` to non-member dependencies only, then
+  `build-override` for build scripts, proc-macros and their dependencies.
+  Workspace manifests such as OpenTaskbar's `codegen-units = 16` override for
+  the app crate now take effect.
+- `OPENBUILD_TRACE=1` prints per-unit scheduler start/end lines and phase
+  timings for diagnosing parallelism.
+- LTO builds now mirror Cargo's rustc flags: library rlibs compile with
+  `-C linker-plugin-lto` (emitting bitcode for the final link instead of
+  also running machine-code generation), final binaries and test harnesses
+  get `-C lto=<value>`, and proc-macros and build scripts never take the
+  LTO flag. Each running unit also holds a jobserver token so nested codegen
+  threads and build-script C compilers share the same job budget as Cargo.
+- Target auto-discovery follows Cargo: an explicit `[lib]` replaces the
+  discovered library, and an explicit target suppresses the discovered
+  target of the same kind at the same source path. A manifest such as
+  OpenTaskbar's `[[bin]] name = "OpenTaskBar" path = "src/main.rs"` no
+  longer compiles and links the app crate twice (the duplicate binary unit
+  roughly doubled the release LTO tail).
 
 ### Added
 

@@ -562,13 +562,23 @@ fn collect_targets(
     };
 
     for discovered in discovery::discover_targets(root, package_name, auto) {
-        // An explicit `[lib]` (plain or proc-macro) replaces the discovered
-        // library target.
-        let duplicate = targets.iter().any(|target| {
-            target.name == discovered.name
-                && (target.kind == discovered.kind
-                    || (target.kind == TargetKind::ProcMacro && discovered.kind == TargetKind::Lib))
-        });
+        // Cargo's target auto-discovery rules: an explicit `[lib]` (plain or
+        // proc-macro) replaces the discovered library target, and an
+        // explicit target suppresses a discovered target of the same kind
+        // at the same source path (e.g. `[[bin]] name = "App",
+        // path = "src/main.rs"` replaces the default `src/main.rs` binary
+        // rather than adding a second one).
+        let duplicate = if discovered.kind == TargetKind::Lib {
+            targets
+                .iter()
+                .any(|target| matches!(target.kind, TargetKind::Lib | TargetKind::ProcMacro))
+        } else {
+            let discovered_path = discovery::normalize_path(&discovered.src_path);
+            targets.iter().any(|target| {
+                target.kind == discovered.kind
+                    && discovery::normalize_path(&target.src_path) == discovered_path
+            })
+        };
 
         if !duplicate {
             targets.push(discovered);
@@ -1483,6 +1493,58 @@ proc-macro = true
                 .map(|target| target.src_path.as_path()),
             Some(Path::new("build.rs"))
         );
+    }
+
+    #[test]
+    fn explicit_bin_replaces_discovered_main_bin() {
+        let dir = TempDir::new("explicit-bin");
+        dir.write(
+            "Cargo.toml",
+            r#"[package]
+name = "demo-pkg"
+version = "0.1.0"
+
+[[bin]]
+name = "Demo"
+path = "src/main.rs"
+"#,
+        );
+        dir.write("src/main.rs", "fn main() {}");
+
+        let workspace = Workspace::load(dir.path()).expect("loads");
+        let bins: Vec<(&str, &Path)> = workspace.packages[0]
+            .targets
+            .iter()
+            .filter(|target| target.kind == TargetKind::Bin)
+            .map(|target| (target.name.as_str(), target.src_path.as_path()))
+            .collect();
+        assert_eq!(bins, [("Demo", Path::new("src/main.rs"))]);
+    }
+
+    #[test]
+    fn explicit_lib_replaces_discovered_lib() {
+        let dir = TempDir::new("explicit-lib");
+        dir.write(
+            "Cargo.toml",
+            r#"[package]
+name = "demo-pkg"
+version = "0.1.0"
+
+[lib]
+name = "custom"
+path = "src/lib.rs"
+"#,
+        );
+        dir.write("src/lib.rs", "");
+
+        let workspace = Workspace::load(dir.path()).expect("loads");
+        let libs: Vec<&str> = workspace.packages[0]
+            .targets
+            .iter()
+            .filter(|target| target.kind == TargetKind::Lib)
+            .map(|target| target.name.as_str())
+            .collect();
+        assert_eq!(libs, ["custom"]);
     }
 
     #[test]

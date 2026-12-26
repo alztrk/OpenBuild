@@ -75,6 +75,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         jobs: None,
         target_dir: None,
         message_format: None,
+        ..BuildOptions::default()
     };
 
     if cold {

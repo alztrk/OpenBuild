@@ -952,7 +952,7 @@ fn build_unit_metas(
             mode
         };
         unit_modes.push(effective_mode);
-        profile_settings_all.push(ProfileSettings::resolve(
+        let mut settings = ProfileSettings::resolve(
             plan.profile,
             unit.crate_type,
             &plan.profiles,
@@ -960,7 +960,14 @@ fn build_unit_metas(
             &unit.package.name,
             &crate::package_version(&unit.package),
             plan.roots.contains(&unit.package),
-        ));
+        );
+        if plan.single_core {
+            settings.apply_single_core_preset();
+        }
+        if let Some(backend) = &plan.codegen_backend {
+            settings.apply_codegen_backend(backend);
+        }
+        profile_settings_all.push(settings);
 
         let mut deps = Vec::new();
         for dep in &unit.dependencies {
@@ -1637,6 +1644,11 @@ fn run_unit_job(
 
         if let Some(cgu) = meta.profile_settings.codegen_units {
             command.arg("-C").arg(format!("codegen-units={cgu}"));
+        }
+        if let Some(backend) = &meta.profile_settings.codegen_backend {
+            // Alternate backends are selected through the unstable flag; the
+            // CLI/engine only allow it on toolchains that accept it.
+            command.arg("-Z").arg(format!("codegen-backend={backend}"));
         }
         let lto_enabled = meta
             .profile_settings

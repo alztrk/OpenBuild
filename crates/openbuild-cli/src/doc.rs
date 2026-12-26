@@ -72,6 +72,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             jobs: None,
             target_dir: target_dir_override.clone(),
             message_format: None,
+            ..BuildOptions::default()
         };
         let (plan, build_toolchain) = prepare(&options)?;
         plan.build(&build_toolchain)

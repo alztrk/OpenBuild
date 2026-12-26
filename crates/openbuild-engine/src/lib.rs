@@ -123,6 +123,14 @@ pub enum BuildError {
         /// Crate that was compiled.
         crate_name: String,
     },
+    /// The requested codegen backend is not available for this toolchain.
+    #[error("codegen backend `{backend}` is not available: {reason}")]
+    UnsupportedCodegenBackend {
+        /// Backend that was requested.
+        backend: String,
+        /// Why the toolchain cannot load it.
+        reason: String,
+    },
     /// A build script exited unsuccessfully.
     #[error("build script of `{package}` failed:\n{stderr}")]
     BuildScript {
@@ -422,6 +430,11 @@ pub struct BuildPlan {
     /// Full package metadata by key, available to build scripts and later
     /// commands (docs, packaging).
     pub(crate) packages: BTreeMap<PackageKey, Package>,
+    /// Single-core preset: one codegen unit per crate, no LTO, no incremental
+    /// compilation (see [`BuildPlan::with_single_core`]).
+    pub(crate) single_core: bool,
+    /// Alternate codegen backend name (`cranelift`); `None` uses LLVM.
+    pub(crate) codegen_backend: Option<String>,
 }
 
 impl BuildPlan {
@@ -704,7 +717,58 @@ impl BuildPlan {
             target_dir,
             activated_optional: activated,
             packages,
+            single_core: false,
+            codegen_backend: None,
         })
+    }
+
+    /// Enables the single-core preset: every unit compiles with one codegen
+    /// unit, LTO is disabled and incremental compilation is skipped. Callers
+    /// pairing this with parallelism should also limit `jobs` (the CLI's
+    /// `--single-core` runs `-j 1`).
+    #[must_use]
+    pub fn with_single_core(mut self, enabled: bool) -> Self {
+        self.single_core = enabled;
+        self
+    }
+
+    /// Selects an alternate codegen backend (`cranelift` or `llvm`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown backends or when `toolchain` cannot load
+    /// the requested backend (stable toolchains and toolchains without the
+    /// backend component installed are rejected up front instead of failing
+    /// inside every `rustc` invocation).
+    pub fn with_codegen_backend(
+        mut self,
+        toolchain: &Toolchain,
+        backend: &str,
+    ) -> Result<Self, BuildError> {
+        let backend = backend.to_ascii_lowercase();
+        if !matches!(backend.as_str(), "llvm" | "cranelift") {
+            return Err(BuildError::UnsupportedCodegenBackend {
+                backend,
+                reason: "supported backends are `llvm` and `cranelift`".to_owned(),
+            });
+        }
+        if !toolchain.supports_codegen_backend(&backend) {
+            let reason = if toolchain.is_nightly() {
+                format!(
+                    "the `rustc-codegen-cranelift-{}` component is not installed in {}",
+                    toolchain.host(),
+                    toolchain.sysroot().display()
+                )
+            } else {
+                format!(
+                    "Cranelift needs a nightly toolchain because the backend is selected with `-Z codegen-backend`; active rustc is {}",
+                    toolchain.version()
+                )
+            };
+            return Err(BuildError::UnsupportedCodegenBackend { backend, reason });
+        }
+        self.codegen_backend = (backend != "llvm").then_some(backend);
+        Ok(self)
     }
 
     /// Units in compilation order.

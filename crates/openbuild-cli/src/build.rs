@@ -18,6 +18,10 @@ Options:
   --release               Build with optimizations
   --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of parallel jobs (default: available CPUs)
+  --single-core           Single-core preset: -j 1, one codegen unit, no LTO,
+                          no incremental compilation
+  --codegen-backend <B>   Codegen backend: llvm (default) or cranelift
+                          (nightly toolchain with the Cranelift component)
   -h, --help              Print this help";
 
 /// Options accepted by `openbuild build`.
@@ -35,6 +39,10 @@ pub struct BuildOptions {
     pub target_dir: Option<PathBuf>,
     /// Diagnostic output format (`human` or `json`).
     pub message_format: Option<String>,
+    /// Single-core preset: one job, one codegen unit, no LTO, no incremental.
+    pub single_core: bool,
+    /// Codegen backend override (`llvm` or `cranelift`).
+    pub codegen_backend: Option<String>,
 }
 
 impl Default for BuildOptions {
@@ -46,6 +54,8 @@ impl Default for BuildOptions {
             jobs: None,
             target_dir: None,
             message_format: None,
+            single_core: false,
+            codegen_backend: None,
         }
     }
 }
@@ -60,6 +70,9 @@ Options:
   --release               Check with the release profile
   --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of parallel jobs (default: available CPUs)
+  --single-core           Single-core preset: -j 1, one codegen unit, no LTO,
+                          no incremental compilation
+  --codegen-backend <B>   Codegen backend: llvm (default) or cranelift
   -h, --help              Print this help";
 
 /// Runs the `check` subcommand.
@@ -74,7 +87,7 @@ pub fn run_check(args: &[String]) -> Result<(), String> {
     let started = Instant::now();
     let format = parse_message_format(options.message_format.as_deref())?;
     let report = plan
-        .check_with_format(&toolchain, jobs_or_default(options.jobs), format)
+        .check_with_format(&toolchain, jobs_for(&options), format)
         .map_err(|error| error.to_string())?;
 
     let summary = format!(
@@ -105,7 +118,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let started = Instant::now();
     let format = parse_message_format(options.message_format.as_deref())?;
     let report = plan
-        .build_with_format(&toolchain, jobs_or_default(options.jobs), format)
+        .build_with_format(&toolchain, jobs_for(&options), format)
         .map_err(|error| error.to_string())?;
 
     let summary = format!(
@@ -192,6 +205,15 @@ fn prepare_with_tests(
     )
     .map_err(|error| error.to_string())?;
 
+    if options.single_core {
+        plan = plan.with_single_core(true);
+    }
+    if let Some(backend) = options.codegen_backend.as_deref() {
+        plan = plan
+            .with_codegen_backend(&toolchain, backend)
+            .map_err(|error| error.to_string())?;
+    }
+
     if tests {
         plan.with_test_units(&workspace, &resolution, &platform)
             .map_err(|error| error.to_string())?;
@@ -214,9 +236,15 @@ fn parse_message_format(value: Option<&str>) -> Result<MessageFormat, String> {
     }
 }
 
-fn jobs_or_default(jobs: Option<usize>) -> usize {
-    jobs.unwrap_or_else(|| {
-        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+/// Effective parallelism for a build: an explicit `-j`, otherwise one job
+/// under `--single-core`, otherwise every available CPU.
+pub(crate) fn jobs_for(options: &BuildOptions) -> usize {
+    options.jobs.unwrap_or_else(|| {
+        if options.single_core {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        }
     })
 }
 
@@ -249,6 +277,13 @@ pub(crate) fn parse_args(args: &[String]) -> Result<BuildOptions, String> {
             }
             other if other.starts_with("--message-format=") => {
                 options.message_format = Some(other["--message-format=".len()..].to_owned());
+            }
+            "--single-core" => options.single_core = true,
+            "--codegen-backend" => {
+                options.codegen_backend = Some(next_value(&mut iter, arg)?.to_owned());
+            }
+            other if other.starts_with("--codegen-backend=") => {
+                options.codegen_backend = Some(other["--codegen-backend=".len()..].to_owned());
             }
             other => return Err(format!("unrecognized argument `{other}`")),
         }
@@ -303,6 +338,22 @@ mod tests {
         assert_eq!(options.manifest_path, std::path::Path::new("."));
         assert!(!options.release);
         assert_eq!(options.jobs, None);
+    }
+
+    #[test]
+    fn parses_single_core_and_codegen_backend() {
+        let options =
+            parse_args(&args(&["--single-core", "--codegen-backend", "cranelift"])).expect("valid");
+        assert!(options.single_core);
+        assert_eq!(options.codegen_backend.as_deref(), Some("cranelift"));
+        assert_eq!(crate::build::jobs_for(&options), 1);
+
+        let options = parse_args(&args(&["--codegen-backend=llvm", "-j", "3"])).expect("valid");
+        assert!(!options.single_core);
+        assert_eq!(options.codegen_backend.as_deref(), Some("llvm"));
+        assert_eq!(crate::build::jobs_for(&options), 3);
+
+        assert!(parse_args(&args(&["--codegen-backend"])).is_err());
     }
 
     #[test]

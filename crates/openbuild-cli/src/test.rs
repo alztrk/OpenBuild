@@ -17,6 +17,8 @@ Options:
   --release               Test with the release profile
   --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of test binaries run in parallel (default: available CPUs)
+  --single-core           Single-core preset (-j 1, one codegen unit, no LTO)
+  --codegen-backend <B>   Codegen backend: llvm (default) or cranelift
   --no-run                Compile the tests without running them
   --no-cache              Always execute test binaries (skip the result cache)
   --doc                   Run documentation tests with `rustdoc --test`
@@ -55,11 +57,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let (plan, toolchain) = build::prepare_tests(&options.build)?;
     let started = Instant::now();
-    let report = match options.build.jobs {
-        Some(jobs) => plan.build_with_jobs(&toolchain, jobs),
-        None => plan.build(&toolchain),
-    }
-    .map_err(|error| error.to_string())?;
+    let report = plan
+        .build_with_jobs(&toolchain, build::jobs_for(&options.build))
+        .map_err(|error| error.to_string())?;
 
     println!(
         "test: {} units ({} compiled, {} cached) in {:.2?}",
@@ -80,7 +80,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let jobs = options.build.jobs.unwrap_or_else(default_jobs);
+    let jobs = build::jobs_for(&options.build);
     let outcomes = run_with_cache(&options, &binaries, jobs);
     let summary = summarize(&outcomes);
 
@@ -184,11 +184,9 @@ fn result_key(binary: &std::path::Path, options: &TestOptions) -> Option<String>
 fn run_doc_tests(options: &TestOptions) -> Result<(), String> {
     let (plan, toolchain) = build::prepare(&options.build)?;
     let started = Instant::now();
-    let report = match options.build.jobs {
-        Some(jobs) => plan.build_with_jobs(&toolchain, jobs),
-        None => plan.build(&toolchain),
-    }
-    .map_err(|error| error.to_string())?;
+    let report = plan
+        .build_with_jobs(&toolchain, build::jobs_for(&options.build))
+        .map_err(|error| error.to_string())?;
     println!(
         "test: {} units ({} compiled, {} cached) in {:.2?}",
         report.total(),
@@ -222,10 +220,6 @@ fn run_doc_tests(options: &TestOptions) -> Result<(), String> {
     }
 }
 
-fn default_jobs() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
-}
-
 fn parse_args(args: &[String]) -> Result<TestOptions, String> {
     let mut options = TestOptions::default();
     let mut iter = args.iter();
@@ -243,6 +237,14 @@ fn parse_args(args: &[String]) -> Result<TestOptions, String> {
             "--release" => options.build.release = true,
             "--target-dir" => {
                 options.build.target_dir = Some(PathBuf::from(next_value(&mut iter, arg)?));
+            }
+            "--single-core" => options.build.single_core = true,
+            "--codegen-backend" => {
+                options.build.codegen_backend = Some(next_value(&mut iter, arg)?.to_owned());
+            }
+            other if other.starts_with("--codegen-backend=") => {
+                options.build.codegen_backend =
+                    Some(other["--codegen-backend=".len()..].to_owned());
             }
             "--no-run" => options.no_run = true,
             "--no-cache" => options.no_cache = true,

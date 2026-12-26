@@ -14,6 +14,8 @@ Options:
  --release Lint with the release profile
  --target-dir <PATH> Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
  -j, --jobs <N> Number of parallel jobs (default: available CPUs)
+ --single-core Single-core preset (-j 1, one codegen unit, no LTO)
+ --codegen-backend <B> Codegen backend: llvm (default) or cranelift
  -h, --help Print this help";
 
 /// Runs the `clippy` subcommand.
@@ -38,11 +40,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let toolchain = toolchain.with_workspace_wrapper(&driver);
 
     let started = Instant::now();
-    let report = match options.jobs {
-        Some(jobs) => plan.check_with_jobs(&toolchain, jobs),
-        None => plan.check(&toolchain),
-    }
-    .map_err(|error| error.to_string())?;
+    let report = plan
+        .check_with_jobs(&toolchain, build::jobs_for(&options))
+        .map_err(|error| error.to_string())?;
 
     println!(
         "clippy: {} units ({} compiled, {} cached) in {:.2?}",

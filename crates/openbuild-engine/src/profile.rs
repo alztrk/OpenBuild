@@ -19,9 +19,34 @@ pub(crate) struct ProfileSettings {
     pub(crate) lto: Option<String>,
     /// Whether `-C incremental=<dir>` should be enabled for workspace members.
     pub(crate) incremental: bool,
+    /// Alternate `-Z codegen-backend=<name>`; `None` keeps the default LLVM
+    /// backend.
+    pub(crate) codegen_backend: Option<String>,
 }
 
 impl ProfileSettings {
+    /// Applies the single-core preset on top of the resolved profile: one
+    /// codegen unit (rustc would otherwise spread codegen over every core),
+    /// no LTO (its link stage is single-threaded and dominates a one-core
+    /// release build), and no incremental compilation state.
+    pub(crate) fn apply_single_core_preset(&mut self) {
+        self.codegen_units = Some(1);
+        self.lto = Some("off".to_owned());
+        self.incremental = false;
+    }
+
+    /// Selects an alternate codegen backend. Alternate backends do not
+    /// support LTO, so LTO is disabled; the backend name is part of the
+    /// fingerprint so its artifacts never mix with LLVM ones.
+    pub(crate) fn apply_codegen_backend(&mut self, backend: &str) {
+        if backend == "llvm" {
+            self.codegen_backend = None;
+            return;
+        }
+        self.lto = None;
+        self.codegen_backend = Some(backend.to_owned());
+    }
+
     /// Resolves effective settings for `crate_type` under `profile`, applying
     /// manifest `[profile.<name>]` overrides and Cargo-style `build-override`
     /// defaults for build scripts, proc-macros and everything they depend on.
@@ -49,6 +74,7 @@ impl ProfileSettings {
                 codegen_units: None,
                 lto: None,
                 incremental: true,
+                codegen_backend: None,
             },
             (Profile::Debug | Profile::Release, true) => Self {
                 // Match Cargo's build-override default so build scripts and
@@ -59,6 +85,7 @@ impl ProfileSettings {
                 codegen_units: None,
                 lto: None,
                 incremental: false,
+                codegen_backend: None,
             },
             (Profile::Release, false) => Self {
                 opt_level: "3".to_owned(),
@@ -66,6 +93,7 @@ impl ProfileSettings {
                 codegen_units: None,
                 lto: None,
                 incremental: false,
+                codegen_backend: None,
             },
         };
 
@@ -145,10 +173,17 @@ impl ProfileSettings {
 
     /// Stable representation included in unit hashes.
     pub(crate) fn fingerprint_string(&self) -> String {
-        format!(
+        let mut rendered = format!(
             "opt={}|dbg={}|cgu={:?}|lto={:?}|inc={}",
             self.opt_level, self.debuginfo, self.codegen_units, self.lto, self.incremental
-        )
+        );
+        // Appended only for alternate backends so the default fingerprint of
+        // every existing unit stays byte-identical.
+        if let Some(backend) = &self.codegen_backend {
+            rendered.push_str("|backend=");
+            rendered.push_str(backend);
+        }
+        rendered
     }
 }
 
@@ -218,6 +253,37 @@ mod tests {
 
     use super::ProfileSettings;
     use crate::{CrateType, Profile};
+
+    #[test]
+    fn applies_single_core_preset_and_backend() {
+        let mut settings = ProfileSettings::resolve(
+            Profile::Release,
+            CrateType::Lib,
+            &BTreeMap::new(),
+            false,
+            "lib",
+            "1.0.0",
+            true,
+        );
+        let default_fp = settings.fingerprint_string();
+        assert!(!default_fp.contains("backend"));
+
+        settings.apply_codegen_backend("cranelift");
+        assert_eq!(settings.codegen_backend.as_deref(), Some("cranelift"));
+        assert!(settings.fingerprint_string().contains("|backend=cranelift"));
+
+        settings.apply_single_core_preset();
+        assert_eq!(settings.codegen_units, Some(1));
+        assert_eq!(settings.lto.as_deref(), Some("off"));
+        assert!(!settings.incremental);
+
+        // Backend selection clears LTO so the preset must be applied after it
+        // to keep LTO off; here LTO is already off either way.
+        settings.apply_codegen_backend("cranelift");
+        assert_eq!(settings.lto, None);
+        settings.apply_codegen_backend("llvm");
+        assert_eq!(settings.codegen_backend, None);
+    }
 
     #[test]
     fn uses_build_override_defaults_for_release_build_scripts() {

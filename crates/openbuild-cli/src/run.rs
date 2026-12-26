@@ -15,6 +15,8 @@ Options:
   --release               Build with optimizations
   --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of parallel jobs (default: available CPUs)
+  --single-core           Single-core preset (-j 1, one codegen unit, no LTO)
+  --codegen-backend <B>   Codegen backend: llvm (default) or cranelift
   --bin <NAME>            Binary to run when the package has several
   -h, --help              Print this help
 
@@ -40,11 +42,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let options = parse_args(args)?;
     let (plan, toolchain) = build::prepare(&options.build)?;
-    match options.build.jobs {
-        Some(jobs) => plan.build_with_jobs(&toolchain, jobs),
-        None => plan.build(&toolchain),
-    }
-    .map_err(|error| error.to_string())?;
+    plan.build_with_jobs(&toolchain, build::jobs_for(&options.build))
+        .map_err(|error| error.to_string())?;
 
     let executables = plan.executables();
     let executable = match &options.bin {
@@ -94,6 +93,14 @@ fn parse_args(args: &[String]) -> Result<RunOptions, String> {
                     return Err(format!("`{arg}` must be at least 1"));
                 }
                 options.build.jobs = Some(parsed);
+            }
+            "--single-core" => options.build.single_core = true,
+            "--codegen-backend" => {
+                options.build.codegen_backend = Some(next_value(&mut iter, arg)?.to_owned());
+            }
+            other if other.starts_with("--codegen-backend=") => {
+                options.build.codegen_backend =
+                    Some(other["--codegen-backend=".len()..].to_owned());
             }
             "--bin" => options.bin = Some(next_value(&mut iter, arg)?.to_owned()),
             other => return Err(format!("unrecognized argument `{other}`")),

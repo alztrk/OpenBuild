@@ -148,7 +148,7 @@ Her özellik hedef olgunluk seviyesine göre etiketlenmiştir: **`[MVP]`** (ilk 
 49. Hızlı linker seçimi ve yapılandırması: Windows `lld-link` (varsayılan hızlı profil) / `link.exe`, Linux `mold`/`lld`, macOS `ld64` `[MVP]`
 50. Cross-compilation hedef desteği (`x64`, `x86`, `ARM64`, `wasm32`) `[v1.0]`
 51. Özel JSON target spec (`--target custom.json`) desteği `[v2.0]`
-52. Alternatif arka uç desteği (dev modunda deneysel `rustc_codegen_cranelift` seçimi) `[v2.0]`
+52. Alternatif arka uç desteği (dev modunda deneysel `rustc_codegen_cranelift` seçimi) `[v2.0]` — uygulandı: `--codegen-backend cranelift` (nightly + `rustc-codegen-cranelift` bileşeni)
 
 ### K6. Derleme Motoru, Zamanlayıcı ve Native C/C++
 53. Deterministik Birim Grafiği (Unit Graph) oluşturma (`host` vs `target`, `lib`/`bin`/`proc-macro`/`build-script`) `[MVP]`

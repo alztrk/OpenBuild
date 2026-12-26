@@ -260,6 +260,45 @@ impl Toolchain {
 
         Some((major, minor, patch))
     }
+
+    /// Whether this is a nightly (or dev) compiler, the only channel that
+    /// accepts `-Z` flags without opting in through `RUSTC_BOOTSTRAP`.
+    #[must_use]
+    pub fn is_nightly(&self) -> bool {
+        self.version.contains("nightly") || self.version.contains("dev")
+    }
+
+    /// Whether an alternate codegen backend (`cranelift`) can be used with
+    /// this toolchain.
+    ///
+    /// The backend must be installed as a rustc component (a shared library
+    /// named `rustc_codegen_<name>*` in the sysroot's `codegen-backends`
+    /// directory) and selected through the unstable `-Z codegen-backend`
+    /// flag, so only nightly toolchains qualify.
+    #[must_use]
+    pub fn supports_codegen_backend(&self, name: &str) -> bool {
+        if name == "llvm" {
+            return true;
+        }
+        if !self.is_nightly() {
+            return false;
+        }
+        let dir = self
+            .sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(&self.host)
+            .join("codegen-backends");
+        let prefix = format!("rustc_codegen_{name}");
+        std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(prefix.as_str())
+            })
+        })
+    }
 }
 
 /// On-disk cache of a [`Toolchain::discover`] result.

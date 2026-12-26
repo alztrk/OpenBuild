@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--single-core` on `build`, `check`, `run`, `test` and `clippy`: a
+  one-core preset (`-j 1`, `-C codegen-units=1`, LTO off, incremental
+  compilation off). On OpenTaskbar's 412-unit release build (opt-level `z`,
+  thin LTO) the LLVM single-core cold build took ~877s vs ~210s on 16 cores
+  (Cranelift single-core: ~401s). The preset only pays off when the machine
+  really has one core, because Cargo's default parallelism already spreads
+  codegen across cores; on multi-core machines `--single-core` trades
+  throughput for a predictable, low-memory build.
+- `--codegen-backend llvm|cranelift` on the same commands. `cranelift`
+  requires a nightly toolchain with the `rustc-codegen-cranelift-<host>`
+  component; other toolchains are rejected before the build starts. LTO is
+  forced off (Cranelift does not support it) and the backend is part of the
+  unit fingerprint so LLVM and Cranelift artifacts never mix. With
+  `RUSTC=<nightly rustc>`, OpenTaskbar's cold release build dropped from
+  ~210s to ~101s, the build reported no errors and produced both binaries
+  (the app binary is ~1% larger: 137.8MB vs 136.7MB; its runtime behavior
+  was not exercised). Feature coverage is Cranelift's, not
+  OpenBuild's — LLVM remains the default and the safe choice for shipping
+  builds.
+
 ### Changed
 
 - Unit fingerprints are stored in a single indexed JSON map

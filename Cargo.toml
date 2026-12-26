@@ -76,3 +76,11 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
+
+# The CLI binary is the product: link-time optimization and a single codegen
+# unit give a faster startup on the warm path (which is dominated by process
+# spawn plus the first few milliseconds of work).
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

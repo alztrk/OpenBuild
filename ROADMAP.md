@@ -48,18 +48,21 @@ repository root. This file tracks the high-level phases and their exit gates.
 
 ## Phase 6 checklist (cross-platform and team scale, v2.0)
 
+Current focus is Windows-only: the items below marked deferred are
+parked until the Windows side is fully settled.
+
 - [x] `openbuild doc` (`--open`) via `rustdoc`
 - [x] `openbuild vendor` (vendored sources preferred by the engine)
 - [x] Benchmark kit (`scripts/bench.py`) and OpenTaskbar head-to-head numbers
 - [ ] Linux/macOS storage: reflink implemented (`FICLONE` / `clonefile`
-      before hardlink/copy, Linux cross-check green) and macOS added to
-      the CI matrix; first green macOS run still to be observed
+      before hardlink/copy, Linux cross-check green) — **deferred**
+      (Windows-first focus; macOS CI runner removed until revisited)
 - [x] `openbuild self-update` (`--check`, platform asset pick, optional
       sha256 verification, binary swap)
 - [x] `openbuild bench` command (cold into throwaway target dir + warm cycles)
 - [x] Optional remote HTTP CAS for team/CI sharing
       (`OPENBUILD_REMOTE_CAS`, `openbuild cas-serve`; S3/zstd cold tier pending)
-- [ ] zstd-compressed cold CAS tier
+- [ ] zstd-compressed cold CAS tier — **deferred** (optional, Windows-first focus)
 - [x] Content-based test-result caching (`openbuild test`, `--no-cache` to bypass)
 - [x] License/advisory audit hook (`openbuild audit`)
 - [x] Build-script sandboxing (opt-in `OPENBUILD_BUILDSCRIPT_ALLOW` allowlist)

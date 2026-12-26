@@ -104,6 +104,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<workspace>/vendor/<name>-<version>`; the build engine prefers vendored
   sources (bypassing the checksum manifest cache) so vendored trees work
   offline and can be patched.
+- `openbuild audit [--deny-license <SPDX>]... [--advisory-db <file.json>]`
+  scans lockfile packages for denied license tokens, missing licenses
+  and advisory-database matches (semver `affected` ranges); findings
+  fail the command unless `--warn-only` is passed.
 - Remote CAS for teams/CI: with `OPENBUILD_REMOTE_CAS=<url>`, stores
   mirror action entries and blobs to a remote over a tiny HTTP protocol
   (`GET`/`PUT /blobs/<hash>`, `/actions/<key>.json`) and fetch them back

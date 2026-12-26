@@ -61,4 +61,5 @@ repository root. This file tracks the high-level phases and their exit gates.
       (`OPENBUILD_REMOTE_CAS`, `openbuild cas-serve`; S3/zstd cold tier pending)
 - [ ] zstd-compressed cold CAS tier
 - [x] Content-based test-result caching (`openbuild test`, `--no-cache` to bypass)
-- [ ] Build-script sandboxing; license/advisory hooks
+- [x] License/advisory audit hook (`openbuild audit`)
+- [ ] Build-script sandboxing (optional allowlist)

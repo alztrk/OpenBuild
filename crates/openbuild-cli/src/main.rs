@@ -1,6 +1,7 @@
 //! The `openbuild` command-line interface.
 
 mod add;
+mod audit;
 mod bench;
 mod build;
 mod casserve;
@@ -56,6 +57,7 @@ Commands:
   self-update  Update openbuild from GitHub releases
   bench       Measure cold and warm build times on this workspace
   cas-serve   Serve a remote CAS directory over HTTP
+  audit       License policy and advisory scan over the lockfile
   ide       Editor integration (rust-project.json)
 
 Options:
@@ -97,6 +99,7 @@ fn main() -> ExitCode {
         Some("self-update") => finish(selfupdate::run(&args[1..])),
         Some("bench") => finish(bench::run(&args[1..])),
         Some("cas-serve") => finish(casserve::run(&args[1..])),
+        Some("audit") => finish(audit::run(&args[1..])),
         Some("ide") => finish(ide::run(&args[1..])),
         Some(other) => {
             eprintln!("error: unrecognized command `{other}`");

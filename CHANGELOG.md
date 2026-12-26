@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Source-tree hashing for CAS keys goes through a persisted per-package
+  source listing (`source-lists.json` beside the fingerprints): unchanged
+  trees are verified with directory/file stamps only — no recursion and no
+  content re-reads — while changed files are re-hashed individually
+  (aggregate identity bumped to `openbuild-source-v2`). The in-memory hash
+  cache now also validates its memo against the current file stamp, fixing
+  stale hashes for files modified mid-build. OpenTaskbar no-op: CAS
+  source-id phase ~80ms → ~30ms, total ~290ms → ~245ms.
+
 ### Fixed
 
 - Local crates are now compiled from their package root with a relative

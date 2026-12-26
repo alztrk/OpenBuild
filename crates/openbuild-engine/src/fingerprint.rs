@@ -30,7 +30,9 @@ struct PersistedHash {
 
 #[derive(Debug, Default)]
 struct HashState {
-    entries: HashMap<PathBuf, String>,
+    /// Path → (len, modified-nanos, hash); the stamp guards the memo so a
+    /// file modified mid-build is never served a stale hash.
+    entries: HashMap<PathBuf, (u64, Option<u64>, String)>,
     persisted: HashMap<String, PersistedHash>,
 }
 
@@ -67,7 +69,12 @@ impl HashCache {
         let stamp = FileStamp::of(path).filter(|stamp| stamp.modified.is_some());
         {
             let state = self.state.lock().expect("hash cache");
-            if let Some(existing) = state.entries.get(path) {
+            if let Some((len, modified, existing)) = state.entries.get(path)
+                && (stamp.is_none()
+                    || stamp
+                        .as_ref()
+                        .is_some_and(|s| s.len == *len && s.modified == *modified))
+            {
                 return Ok(existing.clone());
             }
             if let Some(stamp) = &stamp
@@ -81,7 +88,14 @@ impl HashCache {
         let computed = hash_path(path)?;
         {
             let mut state = self.state.lock().expect("hash cache");
-            state.entries.insert(path.to_path_buf(), computed.clone());
+            state.entries.insert(
+                path.to_path_buf(),
+                (
+                    stamp.as_ref().map_or(0, |s| s.len),
+                    stamp.as_ref().and_then(|s| s.modified),
+                    computed.clone(),
+                ),
+            );
             if let Some(stamp) = stamp {
                 state.persisted.insert(
                     key,
@@ -363,48 +377,190 @@ pub(crate) fn script_output_hash(script: &BuildScriptOutput) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// Content identity of a package's source tree.
-///
-/// Paths are hashed relative to `root`, so the same sources in two worktrees
-/// produce the same identity.
-pub(crate) fn package_source_hash(root: &Path, cache: &HashCache) -> io::Result<String> {
-    let mut hasher = Hasher::new();
-    update_str(&mut hasher, "openbuild-source-v1");
-    hash_source_dir(root, root, cache, &mut hasher)?;
-
-    Ok(hasher.finalize().to_hex().to_string())
+/// Persisted listing of one package source tree: every directory and file
+/// with its (length, mtime) stamp and, for files, the content hash. Lets
+/// [`SourceListStore::source_hash`] verify an unchanged tree with stats
+/// only — no directory recursion or re-reading file contents.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SourceList {
+    /// Relative dir path → (len, modified-nanos).
+    dirs: BTreeMap<String, (u64, Option<u64>)>,
+    /// Relative file path → (len, modified-nanos, content hash).
+    files: BTreeMap<String, (u64, Option<u64>, String)>,
 }
 
-fn hash_source_dir(
-    root: &Path,
-    directory: &Path,
-    cache: &HashCache,
-    hasher: &mut Hasher,
-) -> io::Result<()> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(directory)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect();
-    entries.sort();
+/// Disk-backed store of [`SourceList`]s keyed by package root, written
+/// next to the fingerprints so unchanged trees skip the source walk.
+#[derive(Debug, Default)]
+pub(crate) struct SourceListStore {
+    path: Option<PathBuf>,
+    lists: BTreeMap<String, SourceList>,
+    dirty: bool,
+}
 
-    for path in entries {
-        let name = path
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
+impl SourceListStore {
+    /// Loads lists persisted at `path` (empty when missing/corrupt).
+    pub(crate) fn with_disk(path: &Path) -> Self {
+        let lists = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        if path.is_dir() {
-            if matches!(name, "target" | ".git" | ".openbuild") {
-                continue;
-            }
-            hash_source_dir(root, &path, cache, hasher)?;
-        } else if path.is_file() {
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            update_str(hasher, &relative.to_string_lossy().replace('\\', "/"));
-            update_str(hasher, &cache.hash_path(&path)?);
+        Self {
+            path: Some(path.to_path_buf()),
+            lists,
+            dirty: false,
         }
     }
 
-    Ok(())
+    /// Writes changed lists back (atomic via a temp sibling).
+    pub(crate) fn save(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let Some(path) = &self.path else {
+            return;
+        };
+        let Ok(encoded) = serde_json::to_vec(&self.lists) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let temp = path.with_extension(format!("json.tmp{}", std::process::id()));
+        if fs::write(&temp, encoded).is_ok() {
+            let _ = fs::rename(&temp, path);
+        }
+    }
+
+    /// Content identity of the package tree at `root`.
+    ///
+    /// Fast path: every recorded directory stamp still matches (so no
+    /// file was added/removed/renamed) and every file stamp matches
+    /// (unchanged files keep their recorded hash; changed files are
+    /// re-hashed). Any structural mismatch rebuilds the listing.
+    pub(crate) fn source_hash(&mut self, root: &Path, cache: &HashCache) -> io::Result<String> {
+        let key = root.to_string_lossy().into_owned();
+        if let Some(list) = self.lists.get_mut(&key)
+            && Self::dirs_match(root, list)
+        {
+            let mut changed = false;
+            let mut rebuild = false;
+            for (rel, entry) in &mut list.files {
+                let full = root.join(rel);
+                match FileStamp::of(&full) {
+                    Some(stamp) if stamp.len == entry.0 && stamp.modified == entry.1 => {}
+                    Some(stamp) => {
+                        entry.2 = cache.hash_path(&full)?;
+                        entry.0 = stamp.len;
+                        entry.1 = stamp.modified;
+                        changed = true;
+                    }
+                    None => {
+                        rebuild = true;
+                        break;
+                    }
+                }
+            }
+            if !rebuild {
+                if changed {
+                    self.dirty = true;
+                }
+                return Ok(Self::aggregate(list));
+            }
+        }
+        let list = Self::collect(root, cache)?;
+        let hash = Self::aggregate(&list);
+        self.lists.insert(key, list);
+        self.dirty = true;
+        Ok(hash)
+    }
+
+    fn dirs_match(root: &Path, list: &SourceList) -> bool {
+        list.dirs.iter().all(|(rel, &(len, modified))| {
+            dir_stamp(&root.join(rel))
+                .is_some_and(|(live_len, live_mod)| live_len == len && live_mod == modified)
+        })
+    }
+
+    fn aggregate(list: &SourceList) -> String {
+        let mut hasher = Hasher::new();
+        update_str(&mut hasher, "openbuild-source-v2");
+        for (rel, (_, _, hash)) in &list.files {
+            update_str(&mut hasher, rel);
+            update_str(&mut hasher, hash);
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// Walks the tree once, recording stamps and content hashes.
+    fn collect(root: &Path, cache: &HashCache) -> io::Result<SourceList> {
+        fn walk(
+            root: &Path,
+            directory: &Path,
+            list: &mut SourceList,
+            cache: &HashCache,
+        ) -> io::Result<()> {
+            let relative_of = |path: &Path| {
+                path.strip_prefix(root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            };
+            if let Some(stamp) = dir_stamp(directory) {
+                list.dirs.insert(relative_of(directory), stamp);
+            }
+            let mut entries: Vec<PathBuf> = fs::read_dir(directory)?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                let name = path
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .unwrap_or_default();
+                if path.is_dir() {
+                    if matches!(name, "target" | ".git" | ".openbuild") {
+                        continue;
+                    }
+                    walk(root, &path, list, cache)?;
+                } else if path.is_file() {
+                    let stamp = FileStamp::of(&path);
+                    let hash = cache.hash_path(&path)?;
+                    list.files.insert(
+                        relative_of(&path),
+                        (
+                            stamp.as_ref().map_or(0, |s| s.len),
+                            stamp.and_then(|s| s.modified),
+                            hash,
+                        ),
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        let mut list = SourceList {
+            dirs: BTreeMap::new(),
+            files: BTreeMap::new(),
+        };
+        walk(root, root, &mut list, cache)?;
+        Ok(list)
+    }
+}
+
+fn dir_stamp(path: &Path) -> Option<(u64, Option<u64>)> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|duration| u64::try_from(duration.as_nanos()).ok());
+    Some((metadata.len(), modified))
 }
 
 /// Extracts the 64-char hex archive checksum when `package_root` lives inside
@@ -920,5 +1076,49 @@ C:\\proj\\src\\main.rs:\n";
         };
         assert_ne!(first, third);
         assert_eq!(third, hash_path(&src).expect("fresh hash"));
+    }
+
+    #[test]
+    fn source_list_store_tracks_tree_changes() {
+        use super::SourceListStore;
+
+        let dir = tempdir().expect("temp dir");
+        let root = dir.path().join("pkg");
+        fs::create_dir_all(root.join("src")).expect("src dir");
+        fs::write(root.join("src/lib.rs"), "one").expect("write lib");
+        let list_path = dir.path().join("source-lists.json");
+        let cache = HashCache::default();
+
+        let first = {
+            let mut store = SourceListStore::with_disk(&list_path);
+            let hash = store.source_hash(&root, &cache).expect("hash");
+            store.save();
+            hash
+        };
+        // Unchanged tree: identical identity from the persisted listing.
+        let second = {
+            let store = SourceListStore::with_disk(&list_path);
+            let mut store = store;
+            store.source_hash(&root, &cache).expect("hash again")
+        };
+        assert_eq!(first, second);
+
+        // Content change is picked up.
+        fs::write(root.join("src/lib.rs"), "two").expect("modify lib");
+        let third = {
+            let mut store = SourceListStore::with_disk(&list_path);
+            let hash = store.source_hash(&root, &cache).expect("hash changed");
+            store.save();
+            hash
+        };
+        assert_ne!(first, third);
+
+        // Added file (parent dir stamp changes) rebuilds the listing.
+        fs::write(root.join("src/extra.rs"), "new").expect("write extra");
+        let fourth = {
+            let mut store = SourceListStore::with_disk(&list_path);
+            store.source_hash(&root, &cache).expect("hash added")
+        };
+        assert_ne!(third, fourth);
     }
 }

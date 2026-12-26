@@ -16,10 +16,10 @@ use openbuild_toolchain::Toolchain;
 use serde::Deserialize;
 
 use crate::fingerprint::{
-    HashCache, SavedBuildScriptOutput, UnitFingerprint, compute_cas_action_key,
+    HashCache, SavedBuildScriptOutput, SourceListStore, UnitFingerprint, compute_cas_action_key,
     compute_config_hash, compute_unit_hash, hash_inputs, input_stamps, inputs_confined_to_root,
-    is_fresh, load_fingerprint, package_source_hash, pool_checksum_for_root, save_fingerprint,
-    script_output_hash, snapshot_build_script_watches,
+    is_fresh, load_fingerprint, pool_checksum_for_root, save_fingerprint, script_output_hash,
+    snapshot_build_script_watches,
 };
 use crate::profile::ProfileSettings;
 use crate::{
@@ -1077,6 +1077,7 @@ fn build_unit_metas(
     }
     let um_metas = std::time::Instant::now();
     let mut source_ids: BTreeMap<PackageKey, String> = BTreeMap::new();
+    let mut source_lists = SourceListStore::with_disk(&fp_dir.join("source-lists.json"));
     let mut metas = Vec::with_capacity(count);
     let mut cas_time = std::time::Duration::ZERO;
 
@@ -1102,12 +1103,11 @@ fn build_unit_metas(
             } else if let Some(cached) = source_ids.get(&unit.package) {
                 cached.clone()
             } else {
-                let hash =
-                    package_source_hash(&unit.package_root, hash_cache).map_err(|source| {
-                        BuildError::Io {
-                            path: unit.package_root.clone(),
-                            source,
-                        }
+                let hash = source_lists
+                    .source_hash(&unit.package_root, hash_cache)
+                    .map_err(|source| BuildError::Io {
+                        path: unit.package_root.clone(),
+                        source,
                     })?;
                 source_ids.insert(unit.package.clone(), hash.clone());
                 hash
@@ -1149,6 +1149,7 @@ fn build_unit_metas(
             cas_time
         );
     }
+    source_lists.save();
     Ok(metas)
 }
 

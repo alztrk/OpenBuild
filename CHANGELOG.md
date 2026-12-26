@@ -104,6 +104,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<workspace>/vendor/<name>-<version>`; the build engine prefers vendored
   sources (bypassing the checksum manifest cache) so vendored trees work
   offline and can be patched.
+- `openbuild test` replays successful results from
+  `<target>/<profile>/.fingerprint/test-results.json`, keyed by the test
+  binary's BLAKE3 digest plus filter and forwarded args; failures always
+  re-run, and `--no-cache` disables replay. A repeat run over unchanged
+  binaries reports them as `[cached]` without executing them.
 - `openbuild bench [--release] [--cycles N] [--no-cold]` measures
   OpenBuild on the current workspace natively: one cold build into a
   throwaway target directory plus repeated warm prepare+build cycles

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use openbuild_test::{run as run_tests, summarize};
+use openbuild_test::{ResultCache, run as run_tests, summarize};
 
 use crate::build::{self, BuildOptions};
 
@@ -18,6 +18,7 @@ Options:
   --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of test binaries run in parallel (default: available CPUs)
   --no-run                Compile the tests without running them
+  --no-cache              Always execute test binaries (skip the result cache)
   --doc                   Run documentation tests with `rustdoc --test`
   -h, --help              Print this help
 
@@ -31,6 +32,8 @@ pub struct TestOptions {
     pub build: BuildOptions,
     /// Compile the test harnesses without running them.
     pub no_run: bool,
+    /// Skip the successful-result cache and always execute.
+    pub no_cache: bool,
     /// Run documentation tests (`rustdoc --test`) instead of unit tests.
     pub doc: bool,
     /// Name filter forwarded to every harness.
@@ -78,18 +81,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let jobs = options.build.jobs.unwrap_or_else(default_jobs);
-    let outcomes = run_tests(
-        &binaries,
-        jobs,
-        options.filter.as_deref(),
-        &options.test_args,
-    );
+    let outcomes = run_with_cache(&options, &binaries, jobs);
     let summary = summarize(&outcomes);
 
     for outcome in &outcomes {
         let status = if outcome.success { "ok" } else { "FAILED" };
+        let cached = if outcome.cached { " [cached]" } else { "" };
         println!(
-            "test {}: {status} ({} passed; {} failed; {} ignored)",
+            "test {}: {status} ({} passed; {} failed; {} ignored){cached}",
             outcome.name, outcome.passed, outcome.failed, outcome.ignored
         );
         if !outcome.success {
@@ -117,6 +116,68 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         Err("some tests failed".to_owned())
     }
+}
+
+/// Runs the binaries, replaying cached successes whose content key
+/// (binary BLAKE3 + filter + forwarded args) matches unchanged inputs.
+/// The cache lives beside the fingerprints of the profile that produced
+/// the binaries (`<target>/<profile>/.fingerprint/test-results.json`).
+fn run_with_cache(
+    options: &TestOptions,
+    binaries: &[PathBuf],
+    jobs: usize,
+) -> Vec<openbuild_test::Outcome> {
+    let mut cache = if options.no_cache {
+        ResultCache::disabled()
+    } else if let Some(first) = binaries.first()
+        && let Some(profile_dir) = first.parent().and_then(|deps| deps.parent())
+    {
+        ResultCache::load(&profile_dir.join(".fingerprint").join("test-results.json"))
+    } else {
+        ResultCache::disabled()
+    };
+
+    let keys: Vec<Option<String>> = binaries
+        .iter()
+        .map(|binary| result_key(binary, options))
+        .collect();
+    let mut slots: Vec<Option<openbuild_test::Outcome>> = vec![None; binaries.len()];
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut missing_idx: Vec<usize> = Vec::new();
+    for (index, (binary, key)) in binaries.iter().zip(&keys).enumerate() {
+        if let Some(outcome) = key.as_ref().and_then(|key| cache.get(key)) {
+            slots[index] = Some(outcome);
+        } else {
+            missing.push(binary.clone());
+            missing_idx.push(index);
+        }
+    }
+
+    let fresh = run_tests(
+        &missing,
+        jobs,
+        options.filter.as_deref(),
+        &options.test_args,
+    );
+    for (index, outcome) in missing_idx.iter().zip(&fresh) {
+        if let Some(key) = &keys[*index] {
+            cache.put(key, outcome);
+        }
+        slots[*index] = Some(outcome.clone());
+    }
+    cache.save();
+
+    slots.into_iter().flatten().collect()
+}
+
+/// Content key of a test run: binary digest plus the exact invocation.
+fn result_key(binary: &std::path::Path, options: &TestOptions) -> Option<String> {
+    let digest = openbuild_cas::hash_file(binary).ok()?;
+    Some(format!(
+        "{digest}|filter={}|args={:?}",
+        options.filter.as_deref().unwrap_or(""),
+        options.test_args
+    ))
 }
 
 /// Runs documentation tests for every workspace member library target.
@@ -184,6 +245,7 @@ fn parse_args(args: &[String]) -> Result<TestOptions, String> {
                 options.build.target_dir = Some(PathBuf::from(next_value(&mut iter, arg)?));
             }
             "--no-run" => options.no_run = true,
+            "--no-cache" => options.no_cache = true,
             "--doc" => options.doc = true,
             "-j" | "--jobs" => {
                 let raw = next_value(&mut iter, arg)?;

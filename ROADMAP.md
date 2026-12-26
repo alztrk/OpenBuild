@@ -58,4 +58,5 @@ repository root. This file tracks the high-level phases and their exit gates.
       sha256 verification, binary swap)
 - [x] `openbuild bench` command (cold into throwaway target dir + warm cycles)
 - [ ] Optional remote HTTP/S3 CAS for team/CI sharing; zstd cold CAS tier
-- [ ] Content-based test-result caching; build-script sandboxing; license/advisory hooks
+- [x] Content-based test-result caching (`openbuild test`, `--no-cache` to bypass)
+- [ ] Build-script sandboxing; license/advisory hooks

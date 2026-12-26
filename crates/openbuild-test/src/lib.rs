@@ -10,12 +10,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Outcome of running one test harness binary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Outcome {
     /// Name of the test binary (its file stem).
     pub name: String,
     /// Whether the harness exited successfully.
     pub success: bool,
+    /// Whether this outcome was replayed from the result cache instead
+    /// of executing the binary.
+    #[serde(default)]
+    pub cached: bool,
     /// Number of passing tests.
     pub passed: u32,
     /// Number of failing tests.
@@ -97,6 +101,7 @@ pub fn run(
             slot.clone().unwrap_or_else(|| Outcome {
                 name: binary_name(binary),
                 success: false,
+                cached: false,
                 passed: 0,
                 failed: 0,
                 ignored: 0,
@@ -105,6 +110,78 @@ pub fn run(
             })
         })
         .collect()
+}
+
+/// Disk-backed cache of successful test-binary outcomes, keyed by the
+/// caller-supplied content key (binary digest + filter + forwarded args).
+/// Only successes are stored: failures always re-run so a flaky failure
+/// surfaces immediately instead of replaying.
+#[derive(Debug, Default)]
+pub struct ResultCache {
+    path: Option<PathBuf>,
+    entries: std::collections::BTreeMap<String, Outcome>,
+    dirty: bool,
+}
+
+impl ResultCache {
+    /// Loads the cache stored at `path` (empty when missing or corrupt).
+    #[must_use]
+    pub fn load(path: &Path) -> Self {
+        let entries = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            path: Some(path.to_path_buf()),
+            entries,
+            dirty: false,
+        }
+    }
+
+    /// An inert cache that never reads or writes and hits nothing.
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// Returns the cached outcome for `key`, flagged as replayed.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<Outcome> {
+        self.entries.get(key).map(|outcome| {
+            let mut outcome = outcome.clone();
+            outcome.cached = true;
+            outcome
+        })
+    }
+
+    /// Records `outcome` under `key` when it succeeded.
+    pub fn put(&mut self, key: &str, outcome: &Outcome) {
+        if outcome.success {
+            self.entries.insert(key.to_owned(), outcome.clone());
+            self.dirty = true;
+        }
+    }
+
+    /// Writes the cache back when it changed (atomic via a temp sibling).
+    pub fn save(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let Some(path) = &self.path else {
+            return;
+        };
+        let Ok(encoded) = serde_json::to_vec(&self.entries) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let temp = path.with_extension(format!("json.tmp{}", std::process::id()));
+        if std::fs::write(&temp, encoded).is_ok() {
+            let _ = std::fs::rename(&temp, path);
+        }
+    }
 }
 
 /// Aggregates outcomes into a single summary.
@@ -140,6 +217,7 @@ fn run_binary(binary: &Path, filter: Option<&str>, args: &[String]) -> Outcome {
             Outcome {
                 name,
                 success: output.status.success(),
+                cached: false,
                 passed,
                 failed,
                 ignored,
@@ -150,6 +228,7 @@ fn run_binary(binary: &Path, filter: Option<&str>, args: &[String]) -> Outcome {
         Err(error) => Outcome {
             name,
             success: false,
+            cached: false,
             passed: 0,
             failed: 0,
             ignored: 0,
@@ -254,6 +333,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             Outcome {
                 name: "a".to_owned(),
                 success: true,
+                cached: false,
                 passed: 2,
                 failed: 0,
                 ignored: 1,
@@ -263,6 +343,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             Outcome {
                 name: "b".to_owned(),
                 success: false,
+                cached: false,
                 passed: 0,
                 failed: 3,
                 ignored: 0,
@@ -285,6 +366,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
         let outcomes = vec![Outcome {
             name: "crash".to_owned(),
             success: false,
+            cached: false,
             passed: 0,
             failed: 0,
             ignored: 0,
@@ -295,5 +377,38 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
 
         assert_eq!(summary.failed, 0);
         assert!(!summary.success(), "a crashed binary is not a pass");
+    }
+
+    #[test]
+    fn result_cache_roundtrips_only_successes() {
+        use super::ResultCache;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("test-results.json");
+        let passing = Outcome {
+            name: "a".to_owned(),
+            success: true,
+            cached: false,
+            passed: 2,
+            failed: 0,
+            ignored: 0,
+            stdout: "ok".to_owned(),
+            stderr: String::new(),
+        };
+        let failing = Outcome {
+            success: false,
+            ..passing.clone()
+        };
+
+        let mut cache = ResultCache::load(&path);
+        cache.put("k-pass", &passing);
+        cache.put("k-fail", &failing);
+        cache.save();
+
+        let reloaded = ResultCache::load(&path);
+        let hit = reloaded.get("k-pass").expect("cached success");
+        assert!(hit.cached);
+        assert_eq!(hit.passed, 2);
+        assert!(reloaded.get("k-fail").is_none(), "failures never replay");
     }
 }

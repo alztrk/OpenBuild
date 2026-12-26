@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Git-backed package manifests are parsed once per checkout and cached as a
+  `bincode` index (`~/.openbuild/cache/git-manifests/<checkout>.bin`), and
+  registry source-pool existence checks read the pool directory once instead
+  of per package. OpenTaskbar `plan.load_packages` ~54ms → ~9ms.
 - Fingerprint freshness skips per-file stats for inputs that live inside
   the immutable registry source pool (`~/.openbuild/src/<checksum>/…`):
   the archive checksum already pins their identity, so only workspace

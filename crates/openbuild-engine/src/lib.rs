@@ -1192,23 +1192,22 @@ fn load_packages(
     let config = PkgConfig::from_env();
     let mut registry_keys: Vec<&PackageKey> = Vec::new();
 
-    for key in resolution
-        .packages
-        .keys()
-        .filter(|key| key.source.is_some())
-    {
+    load_git_packages(resolution, &config.home, &mut packages)?;
+    for key in resolution.packages.keys().filter(|key| {
+        key.source
+            .as_deref()
+            .is_some_and(|s| !s.starts_with("git+"))
+    }) {
         let source = key.source.as_deref().unwrap_or_default();
-        if source.starts_with("git+") {
-            packages.insert(key.clone(), load_git_package(key, source, &config.home)?);
-        } else if source.starts_with("registry+") {
-            registry_keys.push(key);
-        } else {
+        if !source.starts_with("registry+") {
             return Err(BuildError::UnsupportedSource {
                 package: key.to_string(),
             });
         }
+        registry_keys.push(key);
     }
-
+    // One walk per Git checkout: several packages can live in the same
+    // repository, and re-scanning the tree for each one is pure overhead.
     if registry_keys.is_empty() {
         return Ok(packages);
     }
@@ -1236,6 +1235,8 @@ fn load_packages(
         locked_by_name.insert((locked.name.as_str(), Some(&locked.version)), locked);
         locked_by_name.insert((locked.name.as_str(), None), locked);
     }
+    let has_vendor_dir = workspace.root.join("vendor").is_dir();
+    let pool_entries = pool_entry_names(&pool);
     for key in registry_keys {
         let Some(version) = &key.version else {
             return Err(BuildError::UnsupportedSource {
@@ -1260,21 +1261,24 @@ fn load_packages(
         // directory into the workspace, and a vendored tree must never
         // fall back to the shared pool (it may be patched). Vendored
         // manifests bypass the checksum cache for the same reason.
-        let vendored = workspace
-            .root
-            .join("vendor")
-            .join(format!("{}-{}", key.name, version));
-        if vendored.is_dir() {
-            let package = openbuild_manifest::load_package(&vendored)?;
-            packages.insert(key.clone(), package);
-            continue;
+        if has_vendor_dir {
+            let vendored = workspace
+                .root
+                .join("vendor")
+                .join(format!("{}-{}", key.name, version));
+            if vendored.is_dir() {
+                let package = openbuild_manifest::load_package(&vendored)?;
+                packages.insert(key.clone(), package);
+                continue;
+            }
         }
-        let directory = pool
-            .lookup(checksum)
-            .ok_or_else(|| BuildError::MissingSource {
+        if !pool_entries.contains(checksum) {
+            return Err(BuildError::MissingSource {
                 package: key.to_string(),
                 pool: config.source_pool(),
-            })?;
+            });
+        }
+        let directory = pool.root().join(checksum);
         let package = load_registry_package(&directory, checksum, &mut manifest_cache)?;
         packages.insert(key.clone(), package);
     }
@@ -1287,6 +1291,20 @@ fn load_packages(
     let _ = platform; // Suppress unused warning for now
 
     Ok(packages)
+}
+
+/// Names of directory entries in the pool, read once so per-package
+/// existence checks avoid hundreds of individual `is_dir` stats.
+fn pool_entry_names(pool: &SourcePool) -> BTreeSet<String> {
+    std::fs::read_dir(pool.root())
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Loads a registry package manifest, caching the parsed package in the
@@ -1307,31 +1325,143 @@ fn load_registry_package(
     Ok(package)
 }
 
+/// Loads every Git-sourced package in `resolution`, walking each checkout
+/// once (several packages can live in the same repository).
+fn load_git_packages(
+    resolution: &Resolution,
+    home: &Path,
+    packages: &mut BTreeMap<PackageKey, Package>,
+) -> Result<(), BuildError> {
+    let mut git_checkouts: BTreeMap<PathBuf, BTreeMap<String, Package>> = BTreeMap::new();
+    for key in resolution
+        .packages
+        .keys()
+        .filter(|key| key.source.is_some())
+    {
+        let source = key.source.as_deref().unwrap_or_default();
+        if !source.starts_with("git+") {
+            continue;
+        }
+        let checkout = git_checkout_path(source, home);
+        let index = match git_checkouts.entry(checkout.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                if !checkout.is_dir() {
+                    return Err(BuildError::MissingSource {
+                        package: key.to_string(),
+                        pool: checkout,
+                    });
+                }
+                entry.insert(load_git_index(&checkout, home)?)
+            }
+        };
+        let package = index
+            .get(&key.name)
+            .cloned()
+            .ok_or_else(|| BuildError::MissingSource {
+                package: key.to_string(),
+                pool: checkout.clone(),
+            })?;
+        packages.insert(key.clone(), package);
+    }
+    Ok(())
+}
+
 /// Loads a Git package from the checkout `openbuild fetch` materialized.
 ///
 /// Checkouts live under `<home>/git/checkouts/<sha256 of "url#rev">`; a
 /// checkout can hold a whole repository, so the package is located by name.
+#[cfg(test)]
 fn load_git_package(key: &PackageKey, source: &str, home: &Path) -> Result<Package, BuildError> {
-    let (url, revision) =
-        split_git_source(source).ok_or_else(|| BuildError::UnsupportedSource {
-            package: key.to_string(),
-        })?;
-    let checkout = home
-        .join("git")
-        .join("checkouts")
-        .join(sha256_hex(format!("{url}#{revision}").as_bytes()));
-
+    let checkout = git_checkout_path(source, home);
     if !checkout.is_dir() {
         return Err(BuildError::MissingSource {
             package: key.to_string(),
             pool: checkout,
         });
     }
+    index_git_checkout(&checkout)?
+        .remove(&key.name)
+        .ok_or_else(|| BuildError::MissingSource {
+            package: key.to_string(),
+            pool: checkout,
+        })
+}
 
-    find_package(&checkout, &key.name)?.ok_or_else(|| BuildError::MissingSource {
-        package: key.to_string(),
-        pool: checkout,
-    })
+/// Directory holding the checkout for a `git+URL?branch=x#rev` source.
+fn git_checkout_path(source: &str, home: &Path) -> PathBuf {
+    let mut checkout = home.join("git").join("checkouts");
+    if let Some((url, revision)) = split_git_source(source) {
+        checkout = checkout.join(sha256_hex(format!("{url}#{revision}").as_bytes()));
+    }
+    checkout
+}
+
+/// Loads (or builds and caches) the package index of a Git checkout.
+///
+/// A checkout is addressed by `url#revision`, so its contents are immutable;
+/// the parsed packages are cached under `<home>/cache/git-manifests` next to
+/// the registry manifest cache and revalidated only against the checkout
+/// directory name.
+fn load_git_index(checkout: &Path, home: &Path) -> Result<BTreeMap<String, Package>, BuildError> {
+    let cache_key = checkout
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default();
+    let cache_path = home
+        .join("cache")
+        .join("git-manifests")
+        .join(format!("{cache_key}.bin"));
+    if !cache_key.is_empty()
+        && let Ok(bytes) = std::fs::read(&cache_path)
+        && let Ok(index) = bincode::deserialize::<BTreeMap<String, Package>>(&bytes)
+    {
+        return Ok(index);
+    }
+    let index = index_git_checkout(checkout)?;
+    if !cache_key.is_empty()
+        && let Ok(encoded) = bincode::serialize(&index)
+    {
+        if let Some(parent) = cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let temp = cache_path.with_extension(format!("bin.tmp{}", std::process::id()));
+        if std::fs::write(&temp, encoded).is_ok() {
+            let _ = std::fs::rename(&temp, &cache_path);
+        }
+    }
+    Ok(index)
+}
+
+/// Parses every package in a Git checkout once, keyed by name.
+///
+/// A checkout can hold a whole repository (including path dependencies that
+/// are separate packages), and several locked packages may come from it, so
+/// the tree is walked and every manifest parsed a single time per checkout.
+fn index_git_checkout(root: &Path) -> Result<BTreeMap<String, Package>, BuildError> {
+    fn walk(directory: &Path, index: &mut BTreeMap<String, Package>) -> Result<(), BuildError> {
+        if directory.join("Cargo.toml").is_file()
+            && let Ok(package) = openbuild_manifest::load_package(directory)
+        {
+            index.entry(package.name.clone()).or_insert(package);
+        }
+        let entries = std::fs::read_dir(directory).map_err(|source| BuildError::Io {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let file_name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+            if path.is_dir() && !matches!(file_name, "target" | ".git") {
+                walk(&path, index)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut index = BTreeMap::new();
+    walk(root, &mut index)?;
+    Ok(index)
 }
 
 /// Splits a lockfile Git source (`git+URL?branch=x#rev`) into URL and revision.
@@ -1341,41 +1471,6 @@ fn split_git_source(source: &str) -> Option<(String, String)> {
     let url = url.split('?').next().unwrap_or(url);
 
     Some((url.to_owned(), revision.to_owned()))
-}
-
-/// Finds the package named `name` anywhere in a Git checkout.
-fn find_package(root: &Path, name: &str) -> Result<Option<Package>, BuildError> {
-    let mut queue = vec![root.to_path_buf()];
-
-    while let Some(directory) = queue.pop() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&directory)
-            .map_err(|source| BuildError::Io {
-                path: directory.clone(),
-                source,
-            })?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .collect();
-        entries.sort();
-
-        if entries
-            .iter()
-            .any(|path| path.file_name().is_some_and(|file| file == "Cargo.toml"))
-            && let Ok(package) = openbuild_manifest::load_package(&directory)
-            && package.name == name
-        {
-            return Ok(Some(package));
-        }
-
-        for path in entries {
-            let file_name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
-            if path.is_dir() && !matches!(file_name, "target" | ".git") {
-                queue.push(path);
-            }
-        }
-    }
-
-    Ok(None)
 }
 
 /// Feature names enabled for registry packages, respecting `default-features = false`.

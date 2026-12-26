@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Unit fingerprints are stored in a single indexed JSON map
+  (`<profile>/.fingerprint/fingerprints.json`) instead of one file per unit;
+  a warm build reads one file rather than 400+, and legacy per-unit files
+  are adopted into the index once and then removed. OpenTaskbar no-op
+  build ~75ms → ~65ms (wall ~140ms → ~125ms).
 - Freshness checks reuse the file stamps collected while refreshing source
   listings instead of statting workspace inputs a second time.
   OpenTaskbar no-op scheduler phase ~83ms → ~72ms.

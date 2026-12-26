@@ -836,7 +836,129 @@ pub(crate) fn load_fingerprint(path: &Path) -> Option<UnitFingerprint> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Name of the single fingerprint index file stored next to the legacy
+/// per-unit `*.json` fingerprints.
+const FINGERPRINT_INDEX_NAME: &str = "fingerprints.json";
+
+/// In-memory view of every unit fingerprint in one `.fingerprint` directory.
+///
+/// Loading 400+ small JSON files on a no-op build costs far more than reading
+/// one index file, so fingerprints are kept in a single JSON map keyed by
+/// file name. Legacy per-unit files are still read as a fallback (and never
+/// written again), so a target directory produced by an older OpenBuild keeps
+/// its cache hits.
+pub(crate) struct FingerprintStore {
+    index_path: PathBuf,
+    dir: PathBuf,
+    entries: std::cell::RefCell<Option<BTreeMap<String, UnitFingerprint>>>,
+    dirty: std::cell::Cell<bool>,
+}
+
+impl FingerprintStore {
+    /// Opens a store backed by `dir/fingerprints.json`.
+    pub(crate) fn new(dir: &Path) -> Self {
+        Self {
+            index_path: dir.join(FINGERPRINT_INDEX_NAME),
+            dir: dir.to_path_buf(),
+            entries: std::cell::RefCell::new(None),
+            dirty: std::cell::Cell::new(false),
+        }
+    }
+
+    fn load(&self) -> std::cell::RefMut<'_, BTreeMap<String, UnitFingerprint>> {
+        let mut slot = self.entries.borrow_mut();
+        if slot.is_none() {
+            let loaded = fs::read(&self.index_path)
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<BTreeMap<String, UnitFingerprint>>(&bytes).ok()
+                })
+                .unwrap_or_default();
+            *slot = Some(loaded);
+        }
+        std::cell::RefMut::map(slot, |entries| entries.as_mut().expect("initialized above"))
+    }
+
+    /// Looks up the fingerprint saved for `path` (normally
+    /// `<fp_dir>/<crate>-<hash>.json`).
+    pub(crate) fn get(&self, path: &Path) -> Option<UnitFingerprint> {
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+            return load_fingerprint(path);
+        };
+        if let Some(found) = self.load().get(name) {
+            return Some(found.clone());
+        }
+        // Legacy layout: one JSON file per unit. Adopt it into the index so
+        // later saves keep it alive and the file is not read again.
+        let legacy = load_fingerprint(&self.dir.join(name))?;
+        self.load().insert(name.to_owned(), legacy.clone());
+        self.dirty.set(true);
+        Some(legacy)
+    }
+
+    /// Stores `fingerprint` for `path` in memory; [`Self::flush`] persists it.
+    pub(crate) fn insert(&self, path: &Path, fingerprint: UnitFingerprint) {
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+            return;
+        };
+        self.load().insert(name.to_owned(), fingerprint);
+        self.dirty.set(true);
+    }
+
+    /// Drops entries whose file name is not in `keep`, bounding the index to
+    /// the units of the latest build.
+    pub(crate) fn retain(&self, keep: &BTreeSet<String>) {
+        let mut entries = self.load();
+        let before = entries.len();
+        entries.retain(|name, _| keep.contains(name));
+        if entries.len() != before {
+            self.dirty.set(true);
+        }
+    }
+
+    /// Writes the index atomically when anything changed, and removes the
+    /// legacy per-unit files that have been folded into it.
+    pub(crate) fn flush(&self) {
+        if !self.dirty.replace(false) {
+            return;
+        }
+        let entries = self.load();
+        let encoded = match serde_json::to_vec(&*entries) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                eprintln!("warning: failed to encode fingerprints: {error}");
+                return;
+            }
+        };
+        let temp = self
+            .index_path
+            .with_extension(format!("json.tmp.{}", std::process::id()));
+        let written = fs::write(&temp, encoded).and_then(|()| fs::rename(&temp, &self.index_path));
+        if let Err(error) = written {
+            eprintln!(
+                "warning: failed to persist fingerprints `{}`: {error}",
+                self.index_path.display()
+            );
+            return;
+        }
+        // The index is authoritative now; stale per-unit files are only
+        // consulted when the index has no entry for a unit.
+        if let Ok(dir) = fs::read_dir(&self.dir) {
+            for entry in dir.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "json")
+                    && entry.file_name() != FINGERPRINT_INDEX_NAME
+                    && entries.contains_key(&entry.file_name().to_string_lossy().into_owned())
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+}
+
 /// Persists a fingerprint atomically to `path`.
+#[cfg(test)]
 pub(crate) fn save_fingerprint(path: &Path, fingerprint: &UnitFingerprint) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1004,10 +1126,11 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        ArtifactIndex, HashCache, UnitFingerprint, fetch_root_identity, hash_inputs, hash_path,
-        inputs_confined_to_root, is_fresh, load_fingerprint, parse_dep_info,
-        pool_checksum_for_root, save_fingerprint,
+        ArtifactIndex, FINGERPRINT_INDEX_NAME, FingerprintStore, HashCache, UnitFingerprint,
+        fetch_root_identity, hash_inputs, hash_path, inputs_confined_to_root, is_fresh,
+        load_fingerprint, parse_dep_info, pool_checksum_for_root, save_fingerprint,
     };
+    use std::collections::BTreeSet;
 
     #[test]
     fn parses_windows_and_unix_dep_info() {
@@ -1284,5 +1407,42 @@ C:\\proj\\src\\main.rs:\n";
             store.source_hash(&root, &cache).expect("hash added")
         };
         assert_ne!(third, fourth);
+    }
+
+    #[test]
+    fn fingerprint_store_round_trips_and_migrates_legacy_files() {
+        let dir = tempdir().expect("temp dir");
+        let path = dir.path().join("demo-abc.json");
+        let fp = UnitFingerprint {
+            config_hash: "cfg".to_owned(),
+            inputs: BTreeMap::from([("a.rs".to_owned(), "hash".to_owned())]),
+            input_stamps: BTreeMap::default(),
+            artifacts: vec!["demo.rlib".to_owned()],
+            script_output: None,
+            watched_env: BTreeMap::default(),
+            watched_paths: BTreeMap::default(),
+        };
+
+        // A legacy per-unit file is adopted into the index and removed on flush.
+        save_fingerprint(&path, &fp).expect("legacy save");
+        let store = FingerprintStore::new(dir.path());
+        assert_eq!(store.get(&path), Some(fp.clone()));
+        store.flush();
+        assert!(dir.path().join(FINGERPRINT_INDEX_NAME).is_file());
+        assert!(!path.exists(), "legacy file removed after migration");
+
+        // A fresh store reads the index without the legacy file.
+        let reopened = FingerprintStore::new(dir.path());
+        assert_eq!(reopened.get(&path), Some(fp.clone()));
+        assert!(reopened.get(&dir.path().join("missing.json")).is_none());
+
+        // New fingerprints are persisted and stale ones pruned.
+        let other = dir.path().join("other-def.json");
+        reopened.insert(&other, fp.clone());
+        reopened.retain(&BTreeSet::from(["other-def.json".to_owned()]));
+        reopened.flush();
+        let final_store = FingerprintStore::new(dir.path());
+        assert!(final_store.get(&path).is_none());
+        assert_eq!(final_store.get(&other), Some(fp));
     }
 }

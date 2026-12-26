@@ -16,10 +16,10 @@ use openbuild_toolchain::Toolchain;
 use serde::Deserialize;
 
 use crate::fingerprint::{
-    ArtifactIndex, HashCache, SavedBuildScriptOutput, SourceListStore, UnitFingerprint,
-    compute_cas_action_key, compute_config_hash, compute_unit_hash, fetch_root_identity,
-    hash_inputs, input_stamps, inputs_confined_to_root, is_fresh, load_fingerprint,
-    save_fingerprint, script_output_hash, snapshot_build_script_watches,
+    ArtifactIndex, FingerprintStore, HashCache, SavedBuildScriptOutput, SourceListStore,
+    UnitFingerprint, compute_cas_action_key, compute_config_hash, compute_unit_hash,
+    fetch_root_identity, hash_inputs, input_stamps, inputs_confined_to_root, is_fresh,
+    script_output_hash, snapshot_build_script_watches,
 };
 use crate::profile::ProfileSettings;
 use crate::{
@@ -80,6 +80,9 @@ struct UnitOutcome {
     artifact: Option<PathBuf>,
     meta_artifact: Option<PathBuf>,
     script_output: Option<BuildScriptOutput>,
+    /// Fingerprint produced by a real compile, persisted by the main thread
+    /// into the shared [`FingerprintStore`].
+    fingerprint: Option<(PathBuf, UnitFingerprint)>,
     rebuilt: bool,
 }
 
@@ -202,6 +205,7 @@ pub(crate) fn execute_plan(
     );
 
     let artifact_index = ArtifactIndex::default();
+    let fingerprints = FingerprintStore::new(&fp_dir);
     let mut states = vec![UnitState::Pending; count];
     let mut meta_paths: Vec<Option<PathBuf>> = vec![None; count];
     let mut link_artifacts: Vec<Option<PathBuf>> = vec![None; count];
@@ -311,7 +315,7 @@ pub(crate) fn execute_plan(
                 // Fast path 1: local fingerprint hit (no dependency rebuilt).
                 if !any_dep_rebuilt
                     && dep_hashes_ready
-                    && let Some(saved) = load_fingerprint(&meta.fingerprint_path)
+                    && let Some(saved) = fingerprints.get(&meta.fingerprint_path)
                     && is_fresh(
                         &saved,
                         &config_hash,
@@ -443,7 +447,7 @@ pub(crate) fn execute_plan(
                                 watched_env: BTreeMap::default(),
                                 watched_paths: BTreeMap::default(),
                             };
-                            let _ = save_fingerprint(&meta.fingerprint_path, &saved);
+                            fingerprints.insert(&meta.fingerprint_path, saved.clone());
                             mark_cached(
                                 index,
                                 unit,
@@ -479,14 +483,17 @@ pub(crate) fn execute_plan(
                 let run_script_only = unit.crate_type == CrateType::BuildScript
                     && !any_dep_rebuilt
                     && dep_hashes_ready
-                    && load_fingerprint(&meta.fingerprint_path).is_some_and(|saved| {
-                        saved.config_hash == config_hash
-                            && !saved.artifacts.is_empty()
-                            && saved.artifacts.iter().all(|p| Path::new(p).is_file())
-                            && saved.inputs.iter().all(|(p, expected)| {
-                                hash_cache.hash_path(Path::new(p)).ok().as_ref() == Some(expected)
-                            })
-                    });
+                    && fingerprints
+                        .get(&meta.fingerprint_path)
+                        .is_some_and(|saved| {
+                            saved.config_hash == config_hash
+                                && !saved.artifacts.is_empty()
+                                && saved.artifacts.iter().all(|p| Path::new(p).is_file())
+                                && saved.inputs.iter().all(|(p, expected)| {
+                                    hash_cache.hash_path(Path::new(p)).ok().as_ref()
+                                        == Some(expected)
+                                })
+                        });
 
                 let extern_paths =
                     build_extern_paths(unit, meta, &plan.units, &meta_paths, &link_artifacts)?;
@@ -614,6 +621,9 @@ pub(crate) fn execute_plan(
                             }
                         );
                     }
+                    if let Some((path, fingerprint)) = outcome.fingerprint {
+                        fingerprints.insert(&path, fingerprint);
+                    }
                     states[index] = UnitState::Done;
                     rebuilt_flags[index] = outcome.rebuilt;
                     if outcome.rebuilt {
@@ -647,6 +657,16 @@ pub(crate) fn execute_plan(
         }
     })?;
 
+    let live_names: BTreeSet<String> = metas
+        .iter()
+        .filter_map(|meta| {
+            meta.fingerprint_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    fingerprints.retain(&live_names);
+    fingerprints.flush();
     save_durations(&fp_dir, &metas, &measured);
     hash_cache.save();
     if std::env::var_os("OPENBUILD_TRACE").is_some() {
@@ -1865,17 +1885,11 @@ fn run_unit_job(
         watched_paths,
     };
 
-    if let Err(error) = save_fingerprint(&meta.fingerprint_path, &fingerprint) {
-        eprintln!(
-            "warning: failed to persist fingerprint `{}`: {error}",
-            meta.fingerprint_path.display()
-        );
-    }
-
     Ok(UnitOutcome {
         artifact: final_artifact,
         meta_artifact: emitted_meta,
         script_output,
+        fingerprint: Some((meta.fingerprint_path.clone(), fingerprint)),
         rebuilt: !job.skip_compile,
     })
 }

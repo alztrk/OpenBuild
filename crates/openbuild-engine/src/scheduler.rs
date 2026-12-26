@@ -1020,18 +1020,31 @@ fn build_unit_metas(
     // back to a source-size estimate so big generated crates are not starved
     // behind alphabetically earlier small ones on a cold build.
     let durations = load_durations(fp_dir);
-    let mut size_cache: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    // Source-size estimates are persisted next to the fingerprints: walking
+    // the `windows` source tree to size one fallback weight costs more than
+    // the whole no-op build otherwise.
+    let mut sizes: BTreeMap<PathBuf, u64> = load_sizes(fp_dir);
+    let mut sizes_dirty = false;
     let mut weights: Vec<u64> = Vec::with_capacity(count);
     for (index, unit) in plan.units.iter().enumerate() {
         let weight = if let Some(&ms) = durations.get(&unit_hashes[index]) {
             ms / 1000 + 1
         } else {
-            let bytes = *size_cache
-                .entry(unit.package_root.clone())
-                .or_insert_with(|| rs_source_bytes(&unit.package_root));
+            let bytes = match sizes.get(&unit.package_root) {
+                Some(&bytes) => bytes,
+                None => {
+                    let bytes = rs_source_bytes(&unit.package_root);
+                    sizes.insert(unit.package_root.clone(), bytes);
+                    sizes_dirty = true;
+                    bytes
+                }
+            };
             1 + bytes / 100_000
         };
         weights.push(weight);
+    }
+    if sizes_dirty {
+        save_sizes(fp_dir, &sizes);
     }
     let mut priority = vec![1u64; count];
     for index in (0..count).rev() {
@@ -1138,6 +1151,29 @@ fn load_durations(fp_dir: &Path) -> BTreeMap<String, u64> {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+fn sizes_path(fp_dir: &Path) -> PathBuf {
+    fp_dir.join("source-sizes.json")
+}
+
+/// Loads the persisted cold-cost estimates per package root.
+fn load_sizes(fp_dir: &Path) -> BTreeMap<PathBuf, u64> {
+    std::fs::read(sizes_path(fp_dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Persists the cold-cost estimates so later builds skip the source walk.
+fn save_sizes(fp_dir: &Path, sizes: &BTreeMap<PathBuf, u64>) {
+    let path = sizes_path(fp_dir);
+    let temp = fp_dir.join(format!("source-sizes.json.tmp.{}", std::process::id()));
+    if let Ok(encoded) = serde_json::to_vec(sizes)
+        && std::fs::write(&temp, encoded).is_ok()
+    {
+        let _ = std::fs::rename(&temp, &path);
+    }
 }
 
 /// Persists the durations measured in this run together with the previous

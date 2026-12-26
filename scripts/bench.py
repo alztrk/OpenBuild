@@ -146,7 +146,6 @@ def measure(
     ob_dir: Path,
 ) -> None:
     c_time, c_rc, c_tail = run(cargo_cmd, repo, env)
-    remove_tree(cargo_dir)
     if wipe_before_openbuild:
         remove_tree(ob_dir)
     o_time, o_rc, o_tail = run(ob_cmd, repo, env)

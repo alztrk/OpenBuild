@@ -13,7 +13,7 @@ Usage: openbuild timings [OPTIONS] [--manifest-path <PATH>]
 
 Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
-  --target <TRIPLE>       Target triple (only the host is supported so far)
+  --target <TRIPLE>       Target triple or custom *.json spec path (host only)
   --release               Build with optimizations
   -h, --help              Print this help";
 

@@ -17,6 +17,8 @@ Usage: openbuild doc [OPTIONS]
 
 Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
+  --no-deps               Do not compile dependencies first (rustdoc
+                          links against whatever is already in deps/)
   --open                  Open the root package docs in a browser
   --target-dir <PATH>     Override the target directory
   -h, --help              Print this help
@@ -33,6 +35,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let mut manifest_path = PathBuf::from(".");
     let mut open = false;
+    let mut no_deps = false;
     let mut target_dir_override: Option<PathBuf> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -44,6 +47,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 );
             }
             "--open" => open = true,
+            "--no-deps" => no_deps = true,
             "--target-dir" => {
                 target_dir_override =
                     Some(PathBuf::from(iter.next().ok_or_else(|| {
@@ -58,18 +62,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let toolchain = Toolchain::discover().map_err(|error| error.to_string())?;
     let rustdoc = toolchain.rustdoc();
 
-    // Dependencies must exist before rustdoc can link against them.
-    let options = BuildOptions {
-        manifest_path: manifest_path.clone(),
-        target: None,
-        release: false,
-        jobs: None,
-        target_dir: target_dir_override.clone(),
-        message_format: None,
-    };
-    let (plan, build_toolchain) = prepare(&options)?;
-    plan.build(&build_toolchain)
-        .map_err(|error| error.to_string())?;
+    // Dependencies must exist before rustdoc can link against them,
+    // unless --no-deps asks to document against an existing build.
+    if !no_deps {
+        let options = BuildOptions {
+            manifest_path: manifest_path.clone(),
+            target: None,
+            release: false,
+            jobs: None,
+            target_dir: target_dir_override.clone(),
+            message_format: None,
+        };
+        let (plan, build_toolchain) = prepare(&options)?;
+        plan.build(&build_toolchain)
+            .map_err(|error| error.to_string())?;
+    }
 
     let base_dir = target_dir(&workspace, target_dir_override.as_deref());
     let deps_dir = base_dir.join("debug").join("deps");

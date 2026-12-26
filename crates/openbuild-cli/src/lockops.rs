@@ -70,12 +70,26 @@ pub(crate) fn resolve_and_write_lockfile(
 }
 
 /// Builds the target platform from an optional `--target` triple.
+/// Resolves a `--target` argument: a builtin triple, or a path to a
+/// custom target-spec JSON file (`.json` suffix or existing file).
 pub(crate) fn platform_from_args(target: Option<&str>) -> Result<Platform, String> {
     match target {
+        Some(value) if is_spec_path(value) => {
+            let path = std::path::Path::new(value);
+            let contents = std::fs::read_to_string(path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Platform::from_spec_json(&contents)
+        }
         Some(triple) => Platform::from_triple(triple),
         None => Ok(Platform::host()),
     }
     .map_err(|error| error.to_string())
+}
+
+/// Whether a `--target` value names a target-spec JSON file.
+#[allow(clippy::case_sensitive_file_extension_comparisons)] // spec paths are conventionally lowercase `.json`
+fn is_spec_path(value: &str) -> bool {
+    value.ends_with(".json") || std::path::Path::new(value).is_file()
 }
 
 /// Chooses the newest non-yanked index version of a crate that satisfies

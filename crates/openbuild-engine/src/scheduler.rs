@@ -127,6 +127,19 @@ pub(crate) fn execute_plan(
     // Git worktrees built with `--target-dir`).
     let _target_lock = crate::TargetLock::acquire(&plan.target_dir)?;
 
+    // Proc-macro policy: a denied proc-macro must never reach rustc,
+    // including via the action cache, so reject it before any unit runs.
+    for unit in &plan.units {
+        if unit.crate_type == CrateType::ProcMacro
+            && crate::buildscript_policy::proc_macro_denied(&unit.package.name)
+        {
+            return Err(BuildError::ProcMacroDenied {
+                package: unit.package.name.clone(),
+                env: crate::buildscript_policy::PROCMACRO_ENV_VAR,
+            });
+        }
+    }
+
     let profile_dir = plan.target_dir.join(plan.profile.directory());
     let deps_dir = profile_dir.join("deps");
     let fp_dir = profile_dir.join(".fingerprint");

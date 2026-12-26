@@ -33,6 +33,51 @@ impl Platform {
         })
     }
 
+    /// Creates a platform from a custom target-spec JSON document (the
+    /// format `rustc --target <file>.json` accepts). The platform is
+    /// derived from the spec's `arch`/`vendor`/`os`/`env` fields and
+    /// validated against the builtin target table.
+    pub fn from_spec_json(spec: &str) -> Result<Self, ResolveError> {
+        let value: serde_json::Value =
+            serde_json::from_str(spec).map_err(|source| ResolveError::LockEntry {
+                entry: "target-spec".to_owned(),
+                message: format!("invalid target-spec JSON: {source}"),
+            })?;
+        let field = |name: &str| {
+            value
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let arch = field("arch");
+        if arch.is_empty() {
+            return Err(ResolveError::LockEntry {
+                entry: "target-spec".to_owned(),
+                message: "target-spec JSON has no `arch` field".to_owned(),
+            });
+        }
+        let mut parts = vec![arch, field("vendor")];
+        // Builtin triples spell macOS as `darwin`; specs spell it `macos`.
+        let os = field("os");
+        parts.push(if os == "macos" {
+            "darwin".to_owned()
+        } else {
+            os
+        });
+        let env = field("env");
+        if !env.is_empty() {
+            parts.push(env);
+        }
+        let triple = parts
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        Self::from_triple(&triple)
+    }
+
     /// The target triple.
     #[must_use]
     pub fn triple(&self) -> &str {
@@ -78,6 +123,32 @@ impl Platform {
 #[cfg(test)]
 mod tests {
     use super::Platform;
+
+    #[test]
+    fn builds_platform_from_custom_spec_json() {
+        let windows = Platform::from_spec_json(
+            r#"{"arch":"x86_64","vendor":"pc","os":"windows","env":"msvc","abi":""}"#,
+        )
+        .expect("windows spec");
+        assert_eq!(windows.triple(), "x86_64-pc-windows-msvc");
+        assert!(windows.matches("cfg(windows)").expect("cfg"));
+
+        let macos = Platform::from_spec_json(
+            r#"{"arch":"aarch64","vendor":"apple","os":"macos","env":""}"#,
+        )
+        .expect("macos spec");
+        assert_eq!(macos.triple(), "aarch64-apple-darwin");
+
+        let linux = Platform::from_spec_json(
+            r#"{"arch":"x86_64","vendor":"unknown","os":"linux","env":"gnu"}"#,
+        )
+        .expect("linux spec");
+        assert_eq!(linux.triple(), "x86_64-unknown-linux-gnu");
+
+        assert!(Platform::from_spec_json("not json").is_err());
+        assert!(Platform::from_spec_json(r#"{"os":"windows"}"#).is_err());
+        assert!(Platform::from_spec_json(r#"{"arch":"sparc","os":"windows"}"#).is_err());
+    }
 
     #[test]
     fn evaluates_cfg_expressions() {

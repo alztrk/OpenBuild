@@ -60,6 +60,16 @@ pub enum BuildError {
         /// Pool that was searched.
         pool: PathBuf,
     },
+    /// A proc-macro crate is denied by the execution policy.
+    #[error(
+        "proc-macro from package `{package}` is denied by policy ({env}); add it to the allowlist to build"
+    )]
+    ProcMacroDenied {
+        /// Package providing the proc-macro.
+        package: String,
+        /// Environment variable carrying the allowlist.
+        env: &'static str,
+    },
     /// A lockfile entry has no checksum.
     #[error("`{package}` has no checksum in the lockfile; regenerate it with `openbuild fetch`")]
     MissingChecksum {

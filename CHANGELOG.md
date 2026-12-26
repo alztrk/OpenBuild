@@ -104,6 +104,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<workspace>/vendor/<name>-<version>`; the build engine prefers vendored
   sources (bypassing the checksum manifest cache) so vendored trees work
   offline and can be patched.
+- `--target` accepts a custom target-spec JSON path (`.json` file) in
+  addition to builtin triples: the platform (`cfg()` evaluation,
+  target-specific deps) derives from the spec's `arch`/`vendor`/`os`/
+  `env` fields. Cross-compilation remains unsupported, so specs must
+  describe the host target.
+- `openbuild doc --no-deps` documents against an already-built deps
+  directory without compiling dependencies first.
+- `OPENBUILD_PROCMACRO_ALLOW` gates proc-macro execution like the
+  build-script allowlist: denied proc-macros fail the build before
+  rustc can load them (network egress of allowed code is not filtered;
+  that would require an OS sandbox).
 - Build-script execution policy: `OPENBUILD_BUILDSCRIPT_ALLOW` can
   restrict which packages' build scripts run (`none` denies all, a
   comma-separated list allows only those packages, unset is Cargo's

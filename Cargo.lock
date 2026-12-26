@@ -1924,6 +1924,7 @@ dependencies = [
  "openbuild-pkg",
  "pubgrub",
  "semver",
+ "serde_json",
  "thiserror",
 ]
 

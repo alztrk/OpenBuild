@@ -14,7 +14,7 @@ Usage: openbuild build [OPTIONS]
 
 Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
-  --target <TRIPLE>       Target triple (only the host is supported so far)
+  --target <TRIPLE>       Target triple or custom *.json spec path (host only)
   --release               Build with optimizations
   --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of parallel jobs (default: available CPUs)
@@ -56,7 +56,7 @@ Usage: openbuild check [OPTIONS]
 
 Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
-  --target <TRIPLE>       Target triple (only the host is supported so far)
+  --target <TRIPLE>       Target triple or custom *.json spec path (host only)
   --release               Check with the release profile
   --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of parallel jobs (default: available CPUs)
@@ -141,11 +141,7 @@ pub fn load_session(
     target: Option<&str>,
 ) -> Result<(Workspace, Resolution, Toolchain, Platform), String> {
     let workspace = Workspace::load(manifest_path).map_err(|error| error.to_string())?;
-    let platform = match target {
-        Some(triple) => Platform::from_triple(triple),
-        None => Ok(Platform::host()),
-    }
-    .map_err(|error| error.to_string())?;
+    let platform = crate::lockops::platform_from_args(target)?;
     let toolchain = Toolchain::discover().map_err(|error| error.to_string())?;
     let resolution = resolve(&workspace, &platform).map_err(|error| error.to_string())?;
 
@@ -169,11 +165,7 @@ fn prepare_with_tests(
     tests: bool,
 ) -> Result<(BuildPlan, Toolchain), String> {
     let workspace = Workspace::load(&options.manifest_path).map_err(|error| error.to_string())?;
-    let platform = match options.target.as_deref() {
-        Some(triple) => Platform::from_triple(triple),
-        None => Ok(Platform::host()),
-    }
-    .map_err(|error| error.to_string())?;
+    let platform = crate::lockops::platform_from_args(options.target.as_deref())?;
 
     let toolchain = Toolchain::discover().map_err(|error| error.to_string())?;
 

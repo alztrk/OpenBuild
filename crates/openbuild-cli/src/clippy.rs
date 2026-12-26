@@ -10,7 +10,7 @@ Usage: openbuild clippy [OPTIONS]
 
 Options:
  --manifest-path <PATH> Path to a manifest or a directory (default: .)
- --target <TRIPLE> Target triple (only the host is supported so far)
+ --target <TRIPLE> Target triple or custom *.json spec path (host only)
  --release Lint with the release profile
  --target-dir <PATH> Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
  -j, --jobs <N> Number of parallel jobs (default: available CPUs)

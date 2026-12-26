@@ -68,3 +68,6 @@ parked until the Windows side is fully settled.
 - [x] Content-based test-result caching (`openbuild test`, `--no-cache` to bypass)
 - [x] License/advisory audit hook (`openbuild audit`)
 - [x] Build-script sandboxing (opt-in `OPENBUILD_BUILDSCRIPT_ALLOW` allowlist)
+- [x] Custom JSON target spec (`--target <file>.json`, host specs)
+- [x] `openbuild doc --no-deps`
+- [x] Proc-macro allowlist (`OPENBUILD_PROCMACRO_ALLOW`; network egress remains unfiltered by design)

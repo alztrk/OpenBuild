@@ -11,7 +11,7 @@ Usage: openbuild run [OPTIONS] [-- ARGS...]
 
 Options:
   --manifest-path <PATH>  Path to a manifest or a directory (default: .)
-  --target <TRIPLE>       Target triple (only the host is supported so far)
+  --target <TRIPLE>       Target triple or custom *.json spec path (host only)
   --release               Build with optimizations
   --target-dir <PATH>     Artifact directory (default: $OPENBUILD_TARGET_DIR or <workspace>/target)
   -j, --jobs <N>          Number of parallel jobs (default: available CPUs)

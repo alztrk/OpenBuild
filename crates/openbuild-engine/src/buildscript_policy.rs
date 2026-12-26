@@ -1,6 +1,6 @@
-//! Build-script execution policy.
+//! Code-execution policy for build scripts and proc-macros.
 //!
-//! By default every build script runs (Cargo parity). When
+//! By default everything runs (Cargo parity). When
 //! `OPENBUILD_BUILDSCRIPT_ALLOW` is set, only the listed packages'
 //! build scripts execute; the value `none` denies all of them. Denied
 //! scripts compile but never run, and the engine proceeds with an empty
@@ -8,6 +8,12 @@
 //! dependent crate then compiles without the script's cfgs/env, which
 //! fails loudly for scripts the crate truly needs while keeping
 //! untrusted scripts from executing arbitrary code.
+//!
+//! `OPENBUILD_PROCMACRO_ALLOW` works the same way for proc-macro crates:
+//! a denied proc-macro fails the build up front, before rustc can load
+//! it. Network egress of allowed code is **not** filtered (that would
+//! need an OS sandbox); the allowlists control *which* untrusted code
+//! gets to execute at all.
 
 use std::collections::BTreeSet;
 
@@ -43,6 +49,18 @@ pub fn allow_list() -> Option<BTreeSet<String>> {
 #[must_use]
 pub fn is_denied(package: &str) -> bool {
     is_denied_from(allow_list().as_ref(), package)
+}
+
+/// Environment variable carrying the proc-macro allowlist.
+pub const PROCMACRO_ENV_VAR: &str = "OPENBUILD_PROCMACRO_ALLOW";
+
+/// Whether building/loading `package`'s proc-macro is denied by policy.
+#[must_use]
+pub fn proc_macro_denied(package: &str) -> bool {
+    is_denied_from(
+        parse_allow_list(std::env::var(PROCMACRO_ENV_VAR).ok().as_deref()).as_ref(),
+        package,
+    )
 }
 
 /// Policy check against an explicit allowlist (`None` allows all).

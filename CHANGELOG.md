@@ -113,6 +113,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scans lockfile packages for denied license tokens, missing licenses
   and advisory-database matches (semver `affected` ranges); findings
   fail the command unless `--warn-only` is passed.
+- Remote CAS blobs use a zstd cold tier: payloads (≥4 KiB) that shrink
+  when compressed are stored behind an `OBZ1` magic prefix and
+  decompressed transparently on fetch (digest-verified afterwards);
+  raw payloads remain readable for backwards compatibility.
 - Remote CAS for teams/CI: with `OPENBUILD_REMOTE_CAS=<url>`, stores
   mirror action entries and blobs to a remote over a tiny HTTP protocol
   (`GET`/`PUT /blobs/<hash>`, `/actions/<key>.json`) and fetch them back

@@ -63,7 +63,8 @@ parked until the Windows side is fully settled.
 - [x] `openbuild bench` command (cold into throwaway target dir + warm cycles)
 - [x] Optional remote HTTP CAS for team/CI sharing
       (`OPENBUILD_REMOTE_CAS`, `openbuild cas-serve`; S3/zstd cold tier pending)
-- [ ] zstd-compressed cold CAS tier — **deferred** (optional, Windows-first focus)
+- [x] zstd-compressed cold CAS tier (remote blobs compress behind an
+      `OBZ1` magic prefix; raw payloads still readable)
 - [x] Content-based test-result caching (`openbuild test`, `--no-cache` to bypass)
 - [x] License/advisory audit hook (`openbuild audit`)
 - [x] Build-script sandboxing (opt-in `OPENBUILD_BUILDSCRIPT_ALLOW` allowlist)

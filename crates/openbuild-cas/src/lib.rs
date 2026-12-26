@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -723,8 +723,19 @@ fn link_or_copy(source: &Path, destination: &Path) -> Result<(), CasError> {
 /// - `GET /actions/<key>.json`    → [`ActionEntry`] JSON (200) or 404
 /// - `PUT /actions/<key>.json`    → store action JSON (2xx)
 ///
+/// Blob payloads are zstd-compressed with an `OBZ1` magic prefix when
+/// that makes them smaller (the cold storage tier); raw payloads without
+/// the magic are accepted for backwards compatibility.
+///
 /// Every operation is best-effort: transport errors, 4xx/5xx and digest
 /// mismatches all degrade to "miss" so builds never depend on the remote.
+///
+/// Magic prefix marking a zstd-compressed blob payload in the remote tier.
+const COLD_MAGIC: &[u8] = b"OBZ1";
+/// Minimum blob size worth compressing for the cold tier.
+const COLD_MIN_BYTES: usize = 4096;
+
+/// HTTP client for a shared remote CAS (see the protocol notes above).
 #[derive(Debug, Clone)]
 pub struct RemoteCas {
     base: String,
@@ -748,15 +759,19 @@ impl RemoteCas {
         &self.base
     }
 
-    /// Fetches a blob by hash, or `None` on any failure.
+    /// Fetches a blob by hash (transparently decompressing the cold
+    /// tier), or `None` on any failure.
     #[must_use]
     pub fn get_blob(&self, hash: &str) -> Option<Vec<u8>> {
-        self.get(&format!("{}/blobs/{hash}", self.base))
+        let stored = self.get(&format!("{}/blobs/{hash}", self.base))?;
+        decode_cold(&stored)
     }
 
-    /// Uploads a blob under its hash (best-effort).
+    /// Uploads a blob under its hash (best-effort), compressing it into
+    /// the cold tier when that shrinks the payload.
     pub fn put_blob(&self, hash: &str, bytes: &[u8]) -> bool {
-        self.put(&format!("{}/blobs/{hash}", self.base), bytes)
+        let stored = encode_cold(bytes);
+        self.put(&format!("{}/blobs/{hash}", self.base), &stored)
     }
 
     /// Fetches an action record's raw JSON bytes, or `None`.
@@ -797,6 +812,34 @@ impl RemoteCas {
             Ok(response) => (200..300).contains(&response.status().as_u16()),
             Err(_) => false,
         }
+    }
+}
+
+/// Encodes a blob for the cold tier: zstd frames behind [`COLD_MAGIC`]
+/// when compression wins, the raw bytes otherwise.
+fn encode_cold(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() < COLD_MIN_BYTES {
+        return bytes.to_vec();
+    }
+    let Ok(mut compressed) = zstd::stream::encode_all(Cursor::new(bytes), 3) else {
+        return bytes.to_vec();
+    };
+    if compressed.len() + COLD_MAGIC.len() >= bytes.len() {
+        return bytes.to_vec();
+    }
+    let mut stored = Vec::with_capacity(COLD_MAGIC.len() + compressed.len());
+    stored.extend_from_slice(COLD_MAGIC);
+    stored.append(&mut compressed);
+    stored
+}
+
+/// Decodes a remote blob payload: zstd-decompresses cold-tier frames,
+/// passes raw payloads through unchanged, `None` when corrupt.
+fn decode_cold(stored: &[u8]) -> Option<Vec<u8>> {
+    if let Some(frame) = stored.strip_prefix(COLD_MAGIC) {
+        zstd::stream::decode_all(Cursor::new(frame)).ok()
+    } else {
+        Some(stored.to_vec())
     }
 }
 
@@ -1121,12 +1164,25 @@ mod tests {
 
         let producer_dir = tempdir().expect("producer dir");
         let output = producer_dir.path().join("out.rlib");
-        fs::write(&output, b"remote-blob-bytes").expect("output");
+        let payload: Vec<u8> = b"remote-blob-bytes ".repeat(512);
+        fs::write(&output, &payload).expect("output");
         let producer = Cas::with_remote(producer_dir.path().join("cas"), &base);
         let key = "a".repeat(64);
         producer
             .put_action(&key, &[("link", &output)])
             .expect("put mirrors to remote");
+
+        // The remote tier stores the blob zstd-compressed (cold tier).
+        let blob_hash = hash_bytes(&payload);
+        let stored =
+            fs::read(server_root.path().join("blobs").join(&blob_hash)).expect("remote blob file");
+        assert!(stored.starts_with(super::COLD_MAGIC), "cold magic prefix");
+        assert!(
+            stored.len() < payload.len() / 4,
+            "compressed {} -> {}",
+            payload.len(),
+            stored.len()
+        );
 
         let consumer_dir = tempdir().expect("consumer dir");
         let consumer = Cas::with_remote(consumer_dir.path().join("cas"), &base);
@@ -1138,11 +1194,33 @@ mod tests {
             .expect("restore")
             .expect("remote action found");
         let path = restored.get("link").expect("link output");
-        assert_eq!(fs::read(path).expect("bytes"), b"remote-blob-bytes");
+        assert_eq!(fs::read(path).expect("bytes"), payload);
 
         // A dead remote degrades to a plain miss, never an error.
         let offline = Cas::with_remote(consumer_dir.path().join("cas2"), "http://127.0.0.1:1");
         assert!(offline.lookup_action(&key).is_none());
+    }
+
+    #[test]
+    fn cold_tier_roundtrips_and_falls_back_to_raw() {
+        use super::{COLD_MAGIC, decode_cold, encode_cold};
+
+        // Small payloads stay raw (no magic), decoding passes them through.
+        let small = b"tiny";
+        assert_eq!(encode_cold(small), small);
+        assert_eq!(decode_cold(small).expect("raw decode"), small);
+
+        // Large compressible payloads shrink behind the magic prefix.
+        let big: Vec<u8> = b"compressible ".repeat(1024);
+        let stored = encode_cold(&big);
+        assert!(stored.starts_with(COLD_MAGIC));
+        assert!(stored.len() < big.len() / 4);
+        assert_eq!(decode_cold(&stored).expect("cold decode"), big);
+
+        // Corrupt cold frames degrade to a miss, never a panic.
+        let mut corrupt = COLD_MAGIC.to_vec();
+        corrupt.extend_from_slice(b"not a zstd frame");
+        assert_eq!(decode_cold(&corrupt), None);
     }
 
     #[test]

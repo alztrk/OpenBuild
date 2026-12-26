@@ -16,10 +16,10 @@ use openbuild_toolchain::Toolchain;
 use serde::Deserialize;
 
 use crate::fingerprint::{
-    HashCache, SavedBuildScriptOutput, SourceListStore, UnitFingerprint, compute_cas_action_key,
-    compute_config_hash, compute_unit_hash, hash_inputs, input_stamps, inputs_confined_to_root,
-    is_fresh, load_fingerprint, pool_checksum_for_root, save_fingerprint, script_output_hash,
-    snapshot_build_script_watches,
+    ArtifactIndex, HashCache, SavedBuildScriptOutput, SourceListStore, UnitFingerprint,
+    compute_cas_action_key, compute_config_hash, compute_unit_hash, fetch_root_identity,
+    hash_inputs, input_stamps, inputs_confined_to_root, is_fresh, load_fingerprint,
+    save_fingerprint, script_output_hash, snapshot_build_script_watches,
 };
 use crate::profile::ProfileSettings;
 use crate::{
@@ -201,6 +201,7 @@ pub(crate) fn execute_plan(
         std::time::Duration::from_hours(7 * 24),
     );
 
+    let artifact_index = ArtifactIndex::default();
     let mut states = vec![UnitState::Pending; count];
     let mut meta_paths: Vec<Option<PathBuf>> = vec![None; count];
     let mut link_artifacts: Vec<Option<PathBuf>> = vec![None; count];
@@ -311,7 +312,13 @@ pub(crate) fn execute_plan(
                 if !any_dep_rebuilt
                     && dep_hashes_ready
                     && let Some(saved) = load_fingerprint(&meta.fingerprint_path)
-                    && is_fresh(&saved, &config_hash, &unit.package_root, &hash_cache)
+                    && is_fresh(
+                        &saved,
+                        &config_hash,
+                        &unit.package_root,
+                        &hash_cache,
+                        &artifact_index,
+                    )
                 {
                     mark_cached(
                         index,
@@ -1098,8 +1105,8 @@ fn build_unit_metas(
                     | CrateType::Test
             );
         let cas_source_id = if cas_eligible {
-            let identity = if let Some(checksum) = pool_checksum_for_root(&unit.package_root) {
-                format!("registry:{checksum}")
+            let identity = if let Some(fetch) = fetch_root_identity(&unit.package_root) {
+                fetch
             } else if let Some(cached) = source_ids.get(&unit.package) {
                 cached.clone()
             } else {

@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Warm-build freshness verification no longer stats each artifact: directory
+  listings are cached lazily so all artifacts in `target/<profile>/deps` are
+  checked with one read, and artifacts/inputs under immutable Git checkouts
+  reuse the same revision-identity shortcut as the registry source pool.
+  OpenTaskbar no-op scheduler phase ~100ms → ~83ms.
 - Git-backed package manifests are parsed once per checkout and cached as a
   `bincode` index (`~/.openbuild/cache/git-manifests/<checkout>.bin`), and
   registry source-pool existence checks read the pool directory once instead

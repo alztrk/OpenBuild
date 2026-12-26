@@ -565,9 +565,43 @@ fn dir_stamp(path: &Path) -> Option<(u64, Option<u64>)> {
 
 /// Extracts the 64-char hex archive checksum when `package_root` lives inside
 /// the content-addressed source pool (`.../<sha256>`).
+#[cfg(test)]
 pub(crate) fn pool_checksum_for_root(package_root: &Path) -> Option<String> {
     let name = package_root.file_name()?.to_str()?;
     (name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())).then(|| name.to_owned())
+}
+
+/// Content identity of an immutable fetched tree that `path` lives in.
+///
+/// Registry sources live under `.../src/<sha256>/...` and pinned Git
+/// checkouts under `.../git/checkouts/<sha256>/...`; in both cases the
+/// 64-char digest (archive checksum or `url#revision` hash) already pins the
+/// tree contents, so callers can reuse it instead of re-hashing files.
+pub(crate) fn fetch_root_identity(path: &Path) -> Option<String> {
+    let components: Vec<&str> = path
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .collect();
+    for (position, name) in components.iter().enumerate() {
+        if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(parent) = position.checked_sub(1).and_then(|i| components.get(i)) else {
+            continue;
+        };
+        match *parent {
+            "src" => return Some(format!("registry:{name}")),
+            "checkouts" => return Some(format!("git:{name}")),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `path` lies inside an immutable fetched tree (see
+/// [`fetch_root_identity`]).
+pub(crate) fn is_immutable_fetch_path(path: &Path) -> bool {
+    fetch_root_identity(path).is_some()
 }
 
 /// Computes the combined configuration hash used for up-to-date checks.
@@ -804,6 +838,49 @@ pub(crate) fn save_fingerprint(path: &Path, fingerprint: &UnitFingerprint) -> io
     Ok(())
 }
 
+/// Lazily cached directory listings used to verify that a fingerprint's
+/// artifacts still exist. A warm build checks hundreds of artifacts that all
+/// live in `deps/`; one directory read replaces hundreds of individual
+/// `stat` calls, and the listing is refreshed the first time an artifact is
+/// not found (so a just-rebuilt sibling is still observed).
+#[derive(Default)]
+pub(crate) struct ArtifactIndex {
+    dirs: std::cell::RefCell<BTreeMap<PathBuf, BTreeSet<String>>>,
+}
+
+impl ArtifactIndex {
+    fn exists(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return path.is_file();
+        };
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+            return path.is_file();
+        };
+        if self
+            .dirs
+            .borrow()
+            .get(parent)
+            .is_some_and(|entries| entries.contains(name))
+        {
+            return true;
+        }
+        // Cache miss: read the directory once. If the entry is present the
+        // cached listing covers all remaining artifacts in the same folder;
+        // if it is absent, re-stat directly so fail-open behavior is unchanged.
+        let entries: BTreeSet<String> = fs::read_dir(parent)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let found = entries.contains(name);
+        self.dirs.borrow_mut().insert(parent.to_path_buf(), entries);
+        if found { true } else { path.is_file() }
+    }
+}
+
 /// Checks whether a cached unit fingerprint still matches the current workspace state.
 ///
 /// Follows fail-open semantics: any missing file, mismatched hash or unreadable
@@ -813,6 +890,7 @@ pub(crate) fn is_fresh(
     expected_config_hash: &str,
     package_root: &Path,
     cache: &HashCache,
+    artifacts: &ArtifactIndex,
 ) -> bool {
     if saved.config_hash != expected_config_hash {
         return false;
@@ -822,23 +900,23 @@ pub(crate) fn is_fresh(
         return false;
     }
 
-    for artifact in &saved.artifacts {
-        if !Path::new(artifact).is_file() {
-            return false;
-        }
+    if !saved
+        .artifacts
+        .iter()
+        .all(|artifact| artifacts.exists(Path::new(artifact)))
+    {
+        return false;
     }
 
-    // Registry sources live in the immutable, content-addressed pool
-    // (`.../src/<sha256>/...`): once the archive checksum is in the package
-    // identity, the files under that root cannot change without a different
-    // root path, so their recorded hashes need no per-file stat. Only paths
-    // actually inside that pool root are skipped; anything else (workspace
-    // files, build outputs, `OUT_DIR` reads) is still verified.
-    let pool_root = pool_checksum_for_root(package_root).map(|_| package_root);
-
+    // Registry sources and Git checkouts live under immutable,
+    // checksum/revision-addressed roots (`.../src/<sha256>/...` and
+    // `.../git/checkouts/<sha256>/...`): once the checksum or revision is in
+    // the package identity, the files below cannot change without a different
+    // root path, so their recorded hashes need no per-file stat. Workspace
+    // files, build outputs and `OUT_DIR` reads are still verified.
     for (path, expected_hash) in &saved.inputs {
         let file = Path::new(path);
-        if pool_root.is_some_and(|root| file.starts_with(root)) {
+        if is_immutable_fetch_path(file) {
             continue;
         }
         if saved
@@ -903,8 +981,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        HashCache, UnitFingerprint, hash_inputs, hash_path, inputs_confined_to_root, is_fresh,
-        load_fingerprint, parse_dep_info, pool_checksum_for_root, save_fingerprint,
+        ArtifactIndex, HashCache, UnitFingerprint, fetch_root_identity, hash_inputs, hash_path,
+        inputs_confined_to_root, is_fresh, load_fingerprint, parse_dep_info,
+        pool_checksum_for_root, save_fingerprint,
     };
 
     #[test]
@@ -1008,12 +1087,19 @@ C:\\proj\\src\\main.rs:\n";
 
         save_fingerprint(&fp_path, &fp).expect("save");
         let loaded = load_fingerprint(&fp_path).expect("load");
-        assert!(is_fresh(&loaded, "cfg1", dir.path(), &HashCache::default()));
+        assert!(is_fresh(
+            &loaded,
+            "cfg1",
+            dir.path(),
+            &HashCache::default(),
+            &ArtifactIndex::default()
+        ));
         assert!(!is_fresh(
             &loaded,
             "cfg2",
             dir.path(),
-            &HashCache::default()
+            &HashCache::default(),
+            &ArtifactIndex::default()
         ));
 
         fs::write(&src, "fn main() { println!(\"hi\"); }").expect("modify src");
@@ -1021,8 +1107,49 @@ C:\\proj\\src\\main.rs:\n";
             &loaded,
             "cfg1",
             dir.path(),
-            &HashCache::default()
+            &HashCache::default(),
+            &ArtifactIndex::default()
         ));
+    }
+
+    #[test]
+    fn recognizes_immutable_fetch_trees() {
+        let sum = "b".repeat(64);
+        let reg = std::path::PathBuf::from(format!("/home/.openbuild/src/{sum}/src/lib.rs"));
+        assert_eq!(
+            fetch_root_identity(&reg).as_deref(),
+            Some(format!("registry:{sum}").as_str())
+        );
+        let git = std::path::PathBuf::from(format!(
+            "/home/.openbuild/git/checkouts/{sum}/crates/plainui/src/lib.rs"
+        ));
+        assert_eq!(
+            fetch_root_identity(&git).as_deref(),
+            Some(format!("git:{sum}").as_str())
+        );
+        let workspace = dir_workspace_path();
+        assert_eq!(fetch_root_identity(&workspace), None);
+    }
+
+    fn dir_workspace_path() -> std::path::PathBuf {
+        std::path::PathBuf::from("/home/projects/demo/crates/app/src/main.rs")
+    }
+
+    #[test]
+    fn artifact_index_resolves_existing_and_missing_files() {
+        let dir = tempdir().expect("temp dir");
+        let existing = dir.path().join("libdemo.rlib");
+        fs::write(&existing, "bin").expect("write");
+        let missing = dir.path().join("gone.rlib");
+        let index = ArtifactIndex::default();
+        assert!(index.exists(&existing));
+        assert!(index.exists(&existing));
+        assert!(!index.exists(&missing));
+        // A file created after the first lookup in a later dir is still found.
+        fs::write(&missing, "bin").expect("write");
+        let index = ArtifactIndex::default();
+        assert!(index.exists(&existing));
+        assert!(index.exists(&missing));
     }
 
     #[test]

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Freshness checks reuse the file stamps collected while refreshing source
+  listings instead of statting workspace inputs a second time.
+  OpenTaskbar no-op scheduler phase ~83ms → ~72ms.
 - Warm-build freshness verification no longer stats each artifact: directory
   listings are cached lazily so all artifacts in `target/<profile>/deps` are
   checked with one read, and artifacts/inputs under immutable Git checkouts

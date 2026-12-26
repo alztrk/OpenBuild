@@ -412,6 +412,23 @@ impl SourceListStore {
         }
     }
 
+    /// Every known file path mapped to its recorded `(len, modified)` stamp.
+    ///
+    /// The listings were just refreshed while computing source identities, so
+    /// freshness checks can reuse these stamps instead of re-statting each
+    /// workspace file a second time in the same build.
+    pub(crate) fn file_stamps(&self) -> FileStamps {
+        let mut stamps = BTreeMap::new();
+        for (root, list) in &self.lists {
+            let root = Path::new(root);
+            for (rel, &(len, modified, _)) in &list.files {
+                let full = root.join(rel);
+                stamps.insert(full.to_string_lossy().into_owned(), (len, modified));
+            }
+        }
+        stamps
+    }
+
     /// Writes changed lists back (atomic via a temp sibling).
     pub(crate) fn save(&mut self) {
         if !self.dirty {
@@ -596,12 +613,6 @@ pub(crate) fn fetch_root_identity(path: &Path) -> Option<String> {
         }
     }
     None
-}
-
-/// Whether `path` lies inside an immutable fetched tree (see
-/// [`fetch_root_identity`]).
-pub(crate) fn is_immutable_fetch_path(path: &Path) -> bool {
-    fetch_root_identity(path).is_some()
 }
 
 /// Computes the combined configuration hash used for up-to-date checks.
@@ -838,6 +849,10 @@ pub(crate) fn save_fingerprint(path: &Path, fingerprint: &UnitFingerprint) -> io
     Ok(())
 }
 
+/// Known file stamps (`path -> (len, modified)`) collected from source
+/// listings, shared with freshness checks to avoid duplicate stats.
+pub(crate) type FileStamps = BTreeMap<String, (u64, Option<u64>)>;
+
 /// Lazily cached directory listings used to verify that a fingerprint's
 /// artifacts still exist. A warm build checks hundreds of artifacts that all
 /// live in `deps/`; one directory read replaces hundreds of individual
@@ -891,6 +906,7 @@ pub(crate) fn is_fresh(
     package_root: &Path,
     cache: &HashCache,
     artifacts: &ArtifactIndex,
+    known_stamps: &FileStamps,
 ) -> bool {
     if saved.config_hash != expected_config_hash {
         return false;
@@ -914,15 +930,22 @@ pub(crate) fn is_fresh(
     // the package identity, the files below cannot change without a different
     // root path, so their recorded hashes need no per-file stat. Workspace
     // files, build outputs and `OUT_DIR` reads are still verified.
+    let immutable_root = fetch_root_identity(package_root).map(|_| package_root);
+
     for (path, expected_hash) in &saved.inputs {
         let file = Path::new(path);
-        if is_immutable_fetch_path(file) {
+        if immutable_root.is_some_and(|root| file.starts_with(root)) {
             continue;
         }
-        if saved
-            .input_stamps
-            .get(path)
-            .is_some_and(|stamp| stamp.matches(file))
+        let saved_stamp = saved.input_stamps.get(path);
+        if saved_stamp.is_some_and(|stamp| stamp.matches(file)) {
+            continue;
+        }
+        // Reuse the stamp recorded by the source listing refreshed earlier in
+        // this build: it describes the same file on disk, so no second stat.
+        if let (Some(stamp), Some(&(len, modified))) = (saved_stamp, known_stamps.get(path))
+            && stamp.len == len
+            && stamp.modified == modified
         {
             continue;
         }
@@ -1092,14 +1115,16 @@ C:\\proj\\src\\main.rs:\n";
             "cfg1",
             dir.path(),
             &HashCache::default(),
-            &ArtifactIndex::default()
+            &ArtifactIndex::default(),
+            &BTreeMap::new()
         ));
         assert!(!is_fresh(
             &loaded,
             "cfg2",
             dir.path(),
             &HashCache::default(),
-            &ArtifactIndex::default()
+            &ArtifactIndex::default(),
+            &BTreeMap::new()
         ));
 
         fs::write(&src, "fn main() { println!(\"hi\"); }").expect("modify src");
@@ -1108,7 +1133,8 @@ C:\\proj\\src\\main.rs:\n";
             "cfg1",
             dir.path(),
             &HashCache::default(),
-            &ArtifactIndex::default()
+            &ArtifactIndex::default(),
+            &BTreeMap::new()
         ));
     }
 

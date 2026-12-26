@@ -164,7 +164,7 @@ pub(crate) fn execute_plan(
     let trace_started = std::time::Instant::now();
     let trace_on = std::env::var_os("OPENBUILD_TRACE").is_some();
 
-    let metas = build_unit_metas(
+    let (metas, file_stamps) = build_unit_metas(
         plan,
         mode,
         &deps_dir,
@@ -318,6 +318,7 @@ pub(crate) fn execute_plan(
                         &unit.package_root,
                         &hash_cache,
                         &artifact_index,
+                        &file_stamps,
                     )
                 {
                     mark_cached(
@@ -676,7 +677,7 @@ pub(crate) fn run_doctests(
         std::env::var("RUSTFLAGS").ok().as_deref(),
     );
     let hash_cache = HashCache::default();
-    let metas = build_unit_metas(
+    let (metas, _file_stamps) = build_unit_metas(
         plan,
         BuildMode::Build,
         &deps_dir,
@@ -872,7 +873,7 @@ fn build_unit_metas(
     rustflags: &[String],
     toolchain: &Toolchain,
     hash_cache: &HashCache,
-) -> Result<Vec<UnitMeta>, BuildError> {
+) -> Result<(Vec<UnitMeta>, crate::fingerprint::FileStamps), BuildError> {
     let meta_trace = std::env::var_os("OPENBUILD_TRACE").is_some();
     let meta_clock = std::time::Instant::now();
     let toolchain_fp = toolchain.fingerprint();
@@ -1157,7 +1158,7 @@ fn build_unit_metas(
         );
     }
     source_lists.save();
-    Ok(metas)
+    Ok((metas, source_lists.file_stamps()))
 }
 
 /// Path of the persisted per-unit duration table (unit hash -> milliseconds).

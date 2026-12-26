@@ -24,6 +24,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # External shared dependencies.
 blake3 = "1"
+bincode = "1.3"
 cfg-expr = { version = "0.20", features = ["targets"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 gix = { version = "0.84", default-features = false, features = [

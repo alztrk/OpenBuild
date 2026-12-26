@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Registry manifest cache is now a single indexed blob
+  (`~/.openbuild/cache/manifests/manifests.blob` + `.idx`) decoded with
+  `bincode`, so a build opens one file instead of 400+ JSON files and
+  decodes only the packages it uses; legacy `<checksum>.json` entries are
+  still honored. Lockfile lookups are indexed once instead of scanning
+  the full package list per registry package. OpenTaskbar
+  `plan.load_packages` ~80ms → ~55ms.
 - Source-tree hashing for CAS keys goes through a persisted per-package
   source listing (`source-lists.json` beside the fingerprints): unchanged
   trees are verified with directory/file stamps only — no recursion and no

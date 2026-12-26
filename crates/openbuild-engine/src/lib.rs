@@ -8,6 +8,7 @@
 
 mod buildscript_policy;
 mod fingerprint;
+mod manifest_cache;
 mod profile;
 mod scheduler;
 
@@ -1213,6 +1214,8 @@ fn load_packages(
     }
 
     let pool = SourcePool::new(config.source_pool())?;
+    let mut manifest_cache =
+        manifest_cache::ManifestCache::open(&config.home.join("cache").join("manifests"));
     let lockfile = workspace
         .load_lockfile()?
         .ok_or_else(|| BuildError::MissingSource {
@@ -1223,6 +1226,16 @@ fn load_packages(
             pool: config.source_pool(),
         })?;
 
+    // Index locked packages once: `Lockfile::package` scans linearly, and
+    // thousands of lookups across a large dependency graph add up.
+    let mut locked_by_name: std::collections::HashMap<
+        (&str, Option<&semver::Version>),
+        &openbuild_manifest::LockedPackage,
+    > = std::collections::HashMap::new();
+    for locked in &lockfile.packages {
+        locked_by_name.insert((locked.name.as_str(), Some(&locked.version)), locked);
+        locked_by_name.insert((locked.name.as_str(), None), locked);
+    }
     for key in registry_keys {
         let Some(version) = &key.version else {
             return Err(BuildError::UnsupportedSource {
@@ -1230,12 +1243,13 @@ fn load_packages(
             });
         };
 
-        let locked = lockfile.package(&key.name, Some(version)).ok_or_else(|| {
-            BuildError::MissingSource {
+        let locked = locked_by_name
+            .get(&(key.name.as_str(), Some(version)))
+            .copied()
+            .ok_or_else(|| BuildError::MissingSource {
                 package: key.to_string(),
                 pool: config.source_pool(),
-            }
-        })?;
+            })?;
         let checksum = locked
             .checksum
             .as_deref()
@@ -1261,7 +1275,7 @@ fn load_packages(
                 package: key.to_string(),
                 pool: config.source_pool(),
             })?;
-        let package = load_registry_package(&directory, checksum, &config.home)?;
+        let package = load_registry_package(&directory, checksum, &mut manifest_cache)?;
         packages.insert(key.clone(), package);
     }
 
@@ -1275,35 +1289,21 @@ fn load_packages(
     Ok(packages)
 }
 
-/// Loads a registry package manifest, caching the parsed package under
-/// `<home>/cache/manifests/<checksum>.json`. The checksum keys immutable
-/// `.crate` contents, so the cache entry never goes stale.
+/// Loads a registry package manifest, caching the parsed package in the
+/// shared [`manifest_cache::ManifestCache`] under `<home>/cache/manifests`.
+/// The checksum keys immutable `.crate` contents, so entries never go stale.
 fn load_registry_package(
     directory: &Path,
     checksum: &str,
-    home: &Path,
+    cache: &mut manifest_cache::ManifestCache,
 ) -> Result<Package, BuildError> {
-    let cache_path = home
-        .join("cache")
-        .join("manifests")
-        .join(format!("{checksum}.json"));
-    if let Ok(bytes) = std::fs::read(&cache_path)
-        && let Ok(mut package) = serde_json::from_slice::<Package>(&bytes)
-    {
+    if let Some(mut package) = cache.get(checksum) {
         package.root = directory.to_path_buf();
         package.manifest_path = directory.join("Cargo.toml");
         return Ok(package);
     }
     let package = openbuild_manifest::load_package(directory)?;
-    if let Ok(encoded) = serde_json::to_vec(&package) {
-        if let Some(parent) = cache_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let temp = cache_path.with_extension(format!("json.tmp{}", std::process::id()));
-        if std::fs::write(&temp, encoded).is_ok() {
-            let _ = std::fs::rename(&temp, &cache_path);
-        }
-    }
+    cache.insert(checksum, &package);
     Ok(package)
 }
 

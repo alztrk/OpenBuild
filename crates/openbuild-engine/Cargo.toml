@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+bincode.workspace = true
 blake3.workspace = true
 jobserver.workspace = true
 openbuild-buildscript.workspace = true

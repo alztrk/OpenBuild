@@ -58,7 +58,8 @@ parked until the Windows side is fully settled.
       before hardlink/copy, Linux cross-check green) — **deferred**
       (Windows-first focus; macOS CI runner removed until revisited)
 - [x] `openbuild self-update` (`--check`, platform asset pick, optional
-      sha256 verification, binary swap)
+      sha256 verification, binary swap; live-verified against the
+      published v0.1.0 GitHub release)
 - [x] `openbuild bench` command (cold into throwaway target dir + warm cycles)
 - [x] Optional remote HTTP CAS for team/CI sharing
       (`OPENBUILD_REMOTE_CAS`, `openbuild cas-serve`; S3/zstd cold tier pending)

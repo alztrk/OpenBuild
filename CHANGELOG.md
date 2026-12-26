@@ -133,8 +133,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   releases: picks the platform asset (skipping archives and checksum
   sidecars), verifies an optional `<asset>.sha256` companion, and swaps
   the binary beside itself. `OPENBUILD_UPDATE_REPO` overrides the
-  `owner/repo` queried. Live verification is pending a first published
-  release (the GitHub API currently answers 403/404 for the repo).
+  `owner/repo` queried. Live-verified against the published v0.1.0
+  GitHub release (`--check` reports up to date; the replace path is
+  covered by mock-transport tests).
 - CAS materialization now prefers copy-on-write reflinks on Unix
   (Linux `FICLONE`, macOS `clonefile`) before hardlink/copy, so cloned
   artifacts never share an inode with the blob; the FFI is the workspace's

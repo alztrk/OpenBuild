@@ -52,8 +52,8 @@ repository root. This file tracks the high-level phases and their exit gates.
 - [x] `openbuild vendor` (vendored sources preferred by the engine)
 - [x] Benchmark kit (`scripts/bench.py`) and OpenTaskbar head-to-head numbers
 - [ ] Linux/macOS storage: reflink implemented (`FICLONE` / `clonefile`
-      before hardlink/copy, Linux cross-check green); runtime verification
-      on Linux/macOS CI still pending (no Mac runner here)
+      before hardlink/copy, Linux cross-check green) and macOS added to
+      the CI matrix; first green macOS run still to be observed
 - [x] `openbuild self-update` (`--check`, platform asset pick, optional
       sha256 verification, binary swap)
 - [x] `openbuild bench` command (cold into throwaway target dir + warm cycles)

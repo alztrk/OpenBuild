@@ -146,7 +146,7 @@ pub(crate) fn execute_plan(
     );
     let jobs = jobs.max(1);
     let jobserver = jobserver::Client::new(jobs).ok();
-    let cas = Cas::new(PkgConfig::from_env().home.join("cache").join("cas"));
+    let cas = Cas::with_remote_env(PkgConfig::from_env().home.join("cache").join("cas"));
     let hash_cache = HashCache::with_disk(&fp_dir.join("hash-cache.json"));
     let trace_started = std::time::Instant::now();
     let trace_on = std::env::var_os("OPENBUILD_TRACE").is_some();

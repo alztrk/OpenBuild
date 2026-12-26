@@ -116,16 +116,47 @@ pub fn hash_file(path: &Path) -> io::Result<String> {
 }
 
 /// Handle to a content-addressed object store and action cache.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Cas {
     root: PathBuf,
+    remote: Option<RemoteCas>,
 }
 
 impl Cas {
     /// Creates a handle for a store rooted at `root`.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            remote: None,
+        }
+    }
+
+    /// Creates a handle that also mirrors to (and fetches from) the
+    /// remote cache at `base_url` (see [`RemoteCas`]).
+    #[must_use]
+    pub fn with_remote(root: impl Into<PathBuf>, base_url: impl Into<String>) -> Self {
+        Self {
+            root: root.into(),
+            remote: Some(RemoteCas::new(base_url)),
+        }
+    }
+
+    /// Creates a handle honoring `OPENBUILD_REMOTE_CAS`: when the
+    /// variable holds an HTTP(S) base URL, a remote cache is attached;
+    /// otherwise it is a purely local store.
+    #[must_use]
+    pub fn with_remote_env(root: impl Into<PathBuf>) -> Self {
+        match std::env::var("OPENBUILD_REMOTE_CAS") {
+            Ok(url) if !url.trim().is_empty() => Self::with_remote(root, url.trim()),
+            _ => Self::new(root),
+        }
+    }
+
+    /// Whether a remote cache is attached.
+    #[must_use]
+    pub fn has_remote(&self) -> bool {
+        self.remote.is_some()
     }
 
     /// Returns the root directory of the store.
@@ -197,6 +228,9 @@ impl Cas {
     pub fn materialize_file(&self, hash: &str, destination: &Path) -> Result<bool, CasError> {
         let blob = self.blob_path(hash);
         if !blob.is_file() {
+            self.fetch_blob_remote(hash);
+        }
+        if !blob.is_file() {
             return Ok(false);
         }
 
@@ -242,7 +276,7 @@ impl Cas {
 
         let encoded = serde_json::to_vec(&entry)?;
         let temp = temp_path(parent, action_key);
-        fs::write(&temp, encoded).map_err(|err| CasError::Io {
+        fs::write(&temp, &encoded).map_err(|err| CasError::Io {
             path: temp.clone(),
             source: err,
         })?;
@@ -252,14 +286,35 @@ impl Cas {
             return Err(CasError::Io { path, source: err });
         }
 
+        // Best-effort mirror: a dead remote never fails a local store.
+        if let Some(remote) = &self.remote {
+            for output in entry.outputs.values() {
+                if let Ok(bytes) = fs::read(self.blob_path(&output.hash)) {
+                    remote.put_blob(&output.hash, &bytes);
+                }
+            }
+            remote.put_action(action_key, &encoded);
+        }
+
         Ok(())
     }
 
     /// Loads an action entry if present, valid, and every referenced blob exists.
     ///
     /// Strictly fail-open: corrupt JSON or missing blobs return `None`.
+    /// A local miss falls back to the remote cache (when attached),
+    /// downloading and hash-verifying the referenced blobs first.
     #[must_use]
     pub fn lookup_action(&self, action_key: &str) -> Option<ActionEntry> {
+        if let Some(entry) = self.lookup_action_local(action_key) {
+            return Some(entry);
+        }
+        self.fetch_action_remote(action_key)?;
+        self.lookup_action_local(action_key)
+    }
+
+    /// Local-only action lookup (no remote fetch).
+    fn lookup_action_local(&self, action_key: &str) -> Option<ActionEntry> {
         let bytes = fs::read(self.action_path(action_key)).ok()?;
         let entry: ActionEntry = serde_json::from_slice(&bytes).ok()?;
         if entry.outputs.is_empty() {
@@ -271,6 +326,77 @@ impl Cas {
             }
         }
         Some(entry)
+    }
+
+    /// Downloads an action record and its blobs from the remote cache,
+    /// verifying every blob against its BLAKE3 hash before storing it
+    /// locally. Returns the entry on success (fail-open otherwise).
+    fn fetch_action_remote(&self, action_key: &str) -> Option<ActionEntry> {
+        let remote = self.remote.as_ref()?;
+        let bytes = remote.get_action(action_key)?;
+        let entry: ActionEntry = serde_json::from_slice(&bytes).ok()?;
+        if entry.outputs.is_empty() {
+            return None;
+        }
+        for output in entry.outputs.values() {
+            if !self.blob_path(&output.hash).is_file() && !self.fetch_blob_remote(&output.hash) {
+                return None;
+            }
+        }
+        // Persist the record locally so later lookups stay offline.
+        let path = self.action_path(action_key);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let temp = path.with_extension(format!("json.tmp{}", std::process::id()));
+        if fs::write(&temp, &bytes).is_ok() {
+            let _ = fs::rename(&temp, &path);
+        }
+        Some(entry)
+    }
+
+    /// Downloads one blob from the remote cache, verifies its digest and
+    /// stores it locally. Returns whether the blob is present afterwards.
+    fn fetch_blob_remote(&self, hash: &str) -> bool {
+        let Some(remote) = &self.remote else {
+            return false;
+        };
+        let Some(bytes) = remote.get_blob(hash) else {
+            return false;
+        };
+        if hash_bytes(&bytes) != hash {
+            return false;
+        }
+        self.write_blob(hash, &bytes).is_ok()
+    }
+
+    /// Atomically stores verified `bytes` as blob `hash` (no-op if present).
+    fn write_blob(&self, hash: &str, bytes: &[u8]) -> Result<(), CasError> {
+        let destination = self.blob_path(hash);
+        if destination.is_file() {
+            return Ok(());
+        }
+        let parent = destination.parent().unwrap_or(&self.root);
+        fs::create_dir_all(parent).map_err(|err| CasError::Io {
+            path: parent.to_path_buf(),
+            source: err,
+        })?;
+        let temp = temp_path(parent, hash);
+        fs::write(&temp, bytes).map_err(|err| CasError::Io {
+            path: temp.clone(),
+            source: err,
+        })?;
+        if let Err(err) = fs::rename(&temp, &destination) {
+            let _ = fs::remove_file(&temp);
+            if destination.is_file() {
+                return Ok(());
+            }
+            return Err(CasError::Io {
+                path: destination,
+                source: err,
+            });
+        }
+        Ok(())
     }
 
     /// Restores every output of `action_key` into `destination_dir`.
@@ -587,6 +713,271 @@ fn link_or_copy(source: &Path, destination: &Path) -> Result<(), CasError> {
     Ok(())
 }
 
+/// Minimal HTTP client + server for a shared remote CAS.
+///
+/// Wire protocol (any tiny key-value HTTP server can host it, or use
+/// [`CasHttpServer`] for a zero-dependency server):
+///
+/// - `GET /blobs/<blake3-hex>`    → blob bytes (200) or 404
+/// - `PUT /blobs/<blake3-hex>`    → store blob bytes (2xx)
+/// - `GET /actions/<key>.json`    → [`ActionEntry`] JSON (200) or 404
+/// - `PUT /actions/<key>.json`    → store action JSON (2xx)
+///
+/// Every operation is best-effort: transport errors, 4xx/5xx and digest
+/// mismatches all degrade to "miss" so builds never depend on the remote.
+#[derive(Debug, Clone)]
+pub struct RemoteCas {
+    base: String,
+    agent: ureq::Agent,
+}
+
+impl RemoteCas {
+    /// Creates a remote client for `base_url` (`http://` or `https://`,
+    /// trailing slashes ignored).
+    #[must_use]
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base: base_url.into().trim_end_matches('/').to_owned(),
+            agent: ureq::Agent::new_with_defaults(),
+        }
+    }
+
+    /// The normalized base URL.
+    #[must_use]
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Fetches a blob by hash, or `None` on any failure.
+    #[must_use]
+    pub fn get_blob(&self, hash: &str) -> Option<Vec<u8>> {
+        self.get(&format!("{}/blobs/{hash}", self.base))
+    }
+
+    /// Uploads a blob under its hash (best-effort).
+    pub fn put_blob(&self, hash: &str, bytes: &[u8]) -> bool {
+        self.put(&format!("{}/blobs/{hash}", self.base), bytes)
+    }
+
+    /// Fetches an action record's raw JSON bytes, or `None`.
+    #[must_use]
+    pub fn get_action(&self, action_key: &str) -> Option<Vec<u8>> {
+        self.get(&format!("{}/actions/{action_key}.json", self.base))
+    }
+
+    /// Uploads an action record's raw JSON bytes (best-effort).
+    pub fn put_action(&self, action_key: &str, bytes: &[u8]) -> bool {
+        self.put(&format!("{}/actions/{action_key}.json", self.base), bytes)
+    }
+
+    fn get(&self, url: &str) -> Option<Vec<u8>> {
+        let mut response = self
+            .agent
+            .get(url)
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call()
+            .ok()?;
+        if response.status() != 200 {
+            return None;
+        }
+        response.body_mut().read_to_vec().ok()
+    }
+
+    fn put(&self, url: &str, bytes: &[u8]) -> bool {
+        let response = self
+            .agent
+            .put(url)
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(bytes);
+        match response {
+            Ok(response) => (200..300).contains(&response.status().as_u16()),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Sequential single-threaded HTTP server hosting the remote-CAS layout
+/// (`blobs/<hash>`, `actions/<key>.json`) under a root directory. Intended
+/// for team LAN / CI use; front it with a real reverse proxy for anything
+/// bigger.
+pub struct CasHttpServer {
+    listener: std::net::TcpListener,
+    root: PathBuf,
+}
+
+impl CasHttpServer {
+    /// Binds `addr` (for example `127.0.0.1:7878` or `0.0.0.0:7878`),
+    /// returning the server and the bound local address.
+    pub fn bind(
+        root: impl Into<PathBuf>,
+        addr: &str,
+    ) -> Result<(Self, std::net::SocketAddr), CasError> {
+        let listener = std::net::TcpListener::bind(addr).map_err(|err| CasError::Io {
+            path: PathBuf::from(addr),
+            source: err,
+        })?;
+        let local = listener.local_addr().map_err(|err| CasError::Io {
+            path: PathBuf::from(addr),
+            source: err,
+        })?;
+        Ok((
+            Self {
+                listener,
+                root: root.into(),
+            },
+            local,
+        ))
+    }
+
+    /// Serves requests until the listener errors or the process exits.
+    pub fn run(&self) {
+        for stream in self.listener.incoming() {
+            let Ok(stream) = stream else {
+                continue;
+            };
+            handle_connection(stream, &self.root);
+        }
+    }
+}
+
+/// Handles one HTTP/1.1 request (GET/HEAD/PUT) and closes the connection.
+fn handle_connection(mut stream: std::net::TcpStream, root: &Path) {
+    use std::io::{BufRead, BufReader};
+
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(clone);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        respond(&mut stream, 400, b"bad request");
+        return;
+    }
+    let (method, target) = (parts[0], parts[1]);
+
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body).is_err() {
+        respond(&mut stream, 400, b"bad body");
+        return;
+    }
+
+    let Some(relative) = cas_relative_path(target) else {
+        respond(&mut stream, 404, b"not found");
+        return;
+    };
+    let path = root.join(&relative);
+
+    match method {
+        "GET" | "HEAD" => match fs::read(&path) {
+            Ok(bytes) => {
+                if method == "HEAD" {
+                    respond_head(&mut stream, 200, bytes.len());
+                } else {
+                    respond(&mut stream, 200, &bytes);
+                }
+            }
+            Err(_) => respond(&mut stream, 404, b"not found"),
+        },
+        "PUT" => {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let temp = path.with_extension(format!("tmp{}", std::process::id()));
+            let stored = fs::write(&temp, &body).and_then(|()| fs::rename(&temp, &path));
+            if stored.is_ok() {
+                respond(&mut stream, 201, b"created");
+            } else {
+                let _ = fs::remove_file(&temp);
+                respond(&mut stream, 500, b"store failed");
+            }
+        }
+        _ => respond(&mut stream, 405, b"method not allowed"),
+    }
+}
+
+/// Maps a request target to a safe relative path (`blobs/<hash>` or
+/// `actions/<key>.json`), rejecting traversal and odd names.
+fn cas_relative_path(target: &str) -> Option<PathBuf> {
+    let clean = target.split('?').next()?;
+    let (kind, name) = clean.strip_prefix('/')?.split_once('/')?;
+    let valid_name = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !name.contains("..")
+    };
+    match kind {
+        "blobs" if valid_name(name) && !name.contains('.') => {
+            Some(PathBuf::from("blobs").join(name))
+        }
+        #[allow(clippy::case_sensitive_file_extension_comparisons)]
+        // names are protocol-generated, lowercase by construction
+        "actions" if valid_name(name) && name.ends_with(".json") => {
+            Some(PathBuf::from("actions").join(name))
+        }
+        _ => None,
+    }
+}
+
+fn respond(stream: &mut std::net::TcpStream, status: u16, body: &[u8]) {
+    use std::io::Write;
+    let reason = http_reason(status);
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn respond_head(stream: &mut std::net::TcpStream, status: u16, len: usize) {
+    use std::io::Write;
+    let reason = http_reason(status);
+    let head =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.flush();
+}
+
+fn http_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Internal Server Error",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -717,5 +1108,52 @@ mod tests {
         assert!(cas.lookup_action(&key1).is_none());
         assert!(cas.lookup_action(&key2).is_some());
         assert!(!cas.blob_path(&orphan_hash).is_file());
+    }
+
+    #[test]
+    fn remote_cas_roundtrips_actions_between_stores() {
+        use super::{Cas, CasHttpServer};
+
+        let server_root = tempdir().expect("server root");
+        let (server, addr) = CasHttpServer::bind(server_root.path(), "127.0.0.1:0").expect("bind");
+        std::thread::spawn(move || server.run());
+        let base = format!("http://{addr}");
+
+        let producer_dir = tempdir().expect("producer dir");
+        let output = producer_dir.path().join("out.rlib");
+        fs::write(&output, b"remote-blob-bytes").expect("output");
+        let producer = Cas::with_remote(producer_dir.path().join("cas"), &base);
+        let key = "a".repeat(64);
+        producer
+            .put_action(&key, &[("link", &output)])
+            .expect("put mirrors to remote");
+
+        let consumer_dir = tempdir().expect("consumer dir");
+        let consumer = Cas::with_remote(consumer_dir.path().join("cas"), &base);
+        assert!(consumer.has_remote());
+        let restored_to = consumer_dir.path().join("restored");
+        fs::create_dir_all(&restored_to).expect("restored dir");
+        let restored = consumer
+            .restore_action(&key, &restored_to)
+            .expect("restore")
+            .expect("remote action found");
+        let path = restored.get("link").expect("link output");
+        assert_eq!(fs::read(path).expect("bytes"), b"remote-blob-bytes");
+
+        // A dead remote degrades to a plain miss, never an error.
+        let offline = Cas::with_remote(consumer_dir.path().join("cas2"), "http://127.0.0.1:1");
+        assert!(offline.lookup_action(&key).is_none());
+    }
+
+    #[test]
+    fn cas_relative_path_rejects_traversal() {
+        use super::cas_relative_path;
+
+        assert!(cas_relative_path("/blobs/abc123").is_some());
+        assert!(cas_relative_path("/actions/key.json").is_some());
+        assert!(cas_relative_path("/blobs/../secret").is_none());
+        assert!(cas_relative_path("/blobs/%2e%2e").is_none());
+        assert!(cas_relative_path("/etc/passwd").is_none());
+        assert!(cas_relative_path("/actions/noext").is_none());
     }
 }

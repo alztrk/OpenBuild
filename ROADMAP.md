@@ -57,6 +57,8 @@ repository root. This file tracks the high-level phases and their exit gates.
 - [x] `openbuild self-update` (`--check`, platform asset pick, optional
       sha256 verification, binary swap)
 - [x] `openbuild bench` command (cold into throwaway target dir + warm cycles)
-- [ ] Optional remote HTTP/S3 CAS for team/CI sharing; zstd cold CAS tier
+- [x] Optional remote HTTP CAS for team/CI sharing
+      (`OPENBUILD_REMOTE_CAS`, `openbuild cas-serve`; S3/zstd cold tier pending)
+- [ ] zstd-compressed cold CAS tier
 - [x] Content-based test-result caching (`openbuild test`, `--no-cache` to bypass)
 - [ ] Build-script sandboxing; license/advisory hooks

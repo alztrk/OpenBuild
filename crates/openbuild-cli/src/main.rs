@@ -3,6 +3,7 @@
 mod add;
 mod bench;
 mod build;
+mod casserve;
 mod clean;
 mod clippy;
 mod doc;
@@ -54,6 +55,7 @@ Commands:
   vendor    Copy all registry dependency sources into vendor/
   self-update  Update openbuild from GitHub releases
   bench       Measure cold and warm build times on this workspace
+  cas-serve   Serve a remote CAS directory over HTTP
   ide       Editor integration (rust-project.json)
 
 Options:
@@ -94,6 +96,7 @@ fn main() -> ExitCode {
         Some("vendor") => finish(vendor::run(&args[1..])),
         Some("self-update") => finish(selfupdate::run(&args[1..])),
         Some("bench") => finish(bench::run(&args[1..])),
+        Some("cas-serve") => finish(casserve::run(&args[1..])),
         Some("ide") => finish(ide::run(&args[1..])),
         Some(other) => {
             eprintln!("error: unrecognized command `{other}`");

@@ -104,6 +104,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<workspace>/vendor/<name>-<version>`; the build engine prefers vendored
   sources (bypassing the checksum manifest cache) so vendored trees work
   offline and can be patched.
+- Remote CAS for teams/CI: with `OPENBUILD_REMOTE_CAS=<url>`, stores
+  mirror action entries and blobs to a remote over a tiny HTTP protocol
+  (`GET`/`PUT /blobs/<hash>`, `/actions/<key>.json`) and fetch them back
+  on local misses, verifying BLAKE3 digests and degrading silently when
+  the remote is unreachable. `openbuild cas-serve [--root] [--bind]`
+  hosts such a store; verified end-to-end (producer push, local CAS
+  removed, consumer restore from the server alone).
 - `openbuild test` replays successful results from
   `<target>/<profile>/.fingerprint/test-results.json`, keyed by the test
   binary's BLAKE3 digest plus filter and forwarded args; failures always

@@ -104,6 +104,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<workspace>/vendor/<name>-<version>`; the build engine prefers vendored
   sources (bypassing the checksum manifest cache) so vendored trees work
   offline and can be patched.
+- Build-script execution policy: `OPENBUILD_BUILDSCRIPT_ALLOW` can
+  restrict which packages' build scripts run (`none` denies all, a
+  comma-separated list allows only those packages, unset is Cargo's
+  allow-all). Denied scripts compile but never execute; the build
+  proceeds with an empty script output and a warning.
 - `openbuild audit [--deny-license <SPDX>]... [--advisory-db <file.json>]`
   scans lockfile packages for denied license tokens, missing licenses
   and advisory-database matches (semver `affected` ranges); findings

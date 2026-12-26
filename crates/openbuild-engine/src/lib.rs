@@ -6,6 +6,7 @@
 //! fingerprint skipping, `build.rs` execution and `jobserver` coordination.
 //! It depends on every crate below it and must never be depended on by them.
 
+mod buildscript_policy;
 mod fingerprint;
 mod profile;
 mod scheduler;

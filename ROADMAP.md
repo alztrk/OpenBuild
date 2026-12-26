@@ -62,4 +62,4 @@ repository root. This file tracks the high-level phases and their exit gates.
 - [ ] zstd-compressed cold CAS tier
 - [x] Content-based test-result caching (`openbuild test`, `--no-cache` to bypass)
 - [x] License/advisory audit hook (`openbuild audit`)
-- [ ] Build-script sandboxing (optional allowlist)
+- [x] Build-script sandboxing (opt-in `OPENBUILD_BUILDSCRIPT_ALLOW` allowlist)

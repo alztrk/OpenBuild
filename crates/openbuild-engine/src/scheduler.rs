@@ -1764,12 +1764,25 @@ fn run_unit_job(
     }
 
     let script_output = if unit.crate_type == CrateType::BuildScript {
-        let output =
-            plan.run_build_script(unit, toolchain, jobserver, &job.dep_metadata, job.rustflags)?;
-        for warning in &output.warnings {
-            eprintln!("warning({}): {warning}", unit.package.name);
+        if crate::buildscript_policy::is_denied(&unit.package.name) {
+            eprintln!(
+                "warning({}): build script execution skipped by OPENBUILD_BUILDSCRIPT_ALLOW policy",
+                unit.package.name
+            );
+            Some(BuildScriptOutput::default())
+        } else {
+            let output = plan.run_build_script(
+                unit,
+                toolchain,
+                jobserver,
+                &job.dep_metadata,
+                job.rustflags,
+            )?;
+            for warning in &output.warnings {
+                eprintln!("warning({}): {warning}", unit.package.name);
+            }
+            Some(output)
         }
-        Some(output)
     } else {
         None
     };

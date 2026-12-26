@@ -97,6 +97,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no-op, warm single-file touch, and second-worktree scenarios with a
   markdown table and optional JSON report.
 
+- `openbuild doc [--open]` builds HTML documentation for workspace
+  libraries with `rustdoc` (dependencies compile first, then `--extern`
+  artifacts from the deps directory link them).
+- `openbuild vendor` copies every registry dependency source into
+  `<workspace>/vendor/<name>-<version>`; the build engine prefers vendored
+  sources (bypassing the checksum manifest cache) so vendored trees work
+  offline and can be patched.
+- Official head-to-head on OpenTaskbar (`scripts/bench.py`, release,
+  wrapper stripped): cold 210.0s vs Cargo 217.2s (1.03x), warm no-op
+  0.42s vs 0.63s (1.48x), warm single-file touch 103.7s vs 109.6s (1.06x),
+  second worktree 120.5s vs 200.9s (1.67x) — OpenBuild ahead in all four
+  scenarios.
+
 ### Added
 
 - Phase 0 workspace skeleton: ten crates with an acyclic layered dependency

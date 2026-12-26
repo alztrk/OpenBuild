@@ -1231,6 +1231,19 @@ fn load_packages(
             .ok_or_else(|| BuildError::MissingChecksum {
                 package: key.to_string(),
             })?;
+        // Vendored sources win: `openbuild vendor` copies the pool
+        // directory into the workspace, and a vendored tree must never
+        // fall back to the shared pool (it may be patched). Vendored
+        // manifests bypass the checksum cache for the same reason.
+        let vendored = workspace
+            .root
+            .join("vendor")
+            .join(format!("{}-{}", key.name, version));
+        if vendored.is_dir() {
+            let package = openbuild_manifest::load_package(&vendored)?;
+            packages.insert(key.clone(), package);
+            continue;
+        }
         let directory = pool
             .lookup(checksum)
             .ok_or_else(|| BuildError::MissingSource {
@@ -2247,6 +2260,80 @@ edition = \"2021\"
         let error = super::load_git_package(&key, key.source.as_deref().unwrap_or(""), dir.path())
             .expect_err("checkout does not exist");
         assert!(error.to_string().contains("openbuild fetch"));
+    }
+
+    #[test]
+    fn prefers_vendored_registry_sources() {
+        use openbuild_manifest::Lockfile;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let member = root.join("app");
+        std::fs::create_dir_all(member.join("src")).expect("member dir");
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]
+name = \"app\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+regdep = \"1.0\"
+",
+        )
+        .expect("member manifest");
+        std::fs::write(member.join("src/lib.rs"), "").expect("member source");
+
+        let vendored = root.join("vendor").join("regdep-1.0.0");
+        std::fs::create_dir_all(vendored.join("src")).expect("vendor dir");
+        std::fs::write(
+            vendored.join("Cargo.toml"),
+            "[package]
+name = \"regdep\"
+version = \"1.0.0\"
+edition = \"2021\"
+",
+        )
+        .expect("vendor manifest");
+        std::fs::write(vendored.join("src/lib.rs"), "").expect("vendor source");
+
+        let lockfile = Lockfile {
+            version: 4,
+            packages: vec![openbuild_manifest::LockedPackage {
+                name: "regdep".to_owned(),
+                version: Version::new(1, 0, 0),
+                source: Some("registry+https://example.com/".to_owned()),
+                checksum: Some("0".repeat(64)),
+                dependencies: Vec::new(),
+            }],
+        };
+        lockfile.write(root.join("Cargo.lock")).expect("lockfile");
+
+        let mut workspace = workspace(vec![package("app")]);
+        workspace.root = root.to_path_buf();
+
+        let key = PackageKey {
+            name: "regdep".to_owned(),
+            version: Some(Version::new(1, 0, 0)),
+            source: Some("registry+https://example.com/".to_owned()),
+        };
+        let resolution = Resolution {
+            packages: BTreeMap::from([(key.clone(), ResolvedPackage::default())]),
+            roots: vec![PackageKey {
+                name: "app".to_owned(),
+                version: Some(Version::new(0, 1, 0)),
+                source: None,
+            }],
+        };
+
+        // The source pool is empty: only the vendored copy can satisfy the
+        // dependency.
+        let packages =
+            super::load_packages(&workspace, &resolution, &host()).expect("vendored load");
+        let package = packages
+            .get(&key)
+            .expect("vendored package is loaded without the pool");
+        assert_eq!(package.root, vendored);
     }
 
     #[test]

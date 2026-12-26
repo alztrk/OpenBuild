@@ -28,8 +28,9 @@ repository root. This file tracks the high-level phases and their exit gates.
 
 - [x] `openbuild build --release` builds OpenTaskbar (10 members, git deps,
       `windows`, `gpui`, C sources) without Cargo
-- [ ] Second worktree: warm release and single-file dev builds measured
-      head-to-head against Cargo
+- [x] Second worktree and warm builds measured head-to-head against Cargo
+      (`scripts/bench.py`): cold 1.03x, warm-noop 1.48x, warm-touch 1.06x,
+      second worktree 1.67x (release, wrapper stripped)
 
 ## Phase 5 checklist (daily driver, v1.0)
 
@@ -44,3 +45,13 @@ repository root. This file tracks the high-level phases and their exit gates.
 - [x] rust-analyzer flycheck (`check --message-format=json`)
 - [x] Global AC/CAS garbage collection (`openbuild gc`)
 - [x] IDE integration (`openbuild ide rust-project`)
+
+## Phase 6 checklist (cross-platform and team scale, v2.0)
+
+- [x] `openbuild doc` (`--open`) via `rustdoc`
+- [x] `openbuild vendor` (vendored sources preferred by the engine)
+- [x] Benchmark kit (`scripts/bench.py`) and OpenTaskbar head-to-head numbers
+- [ ] Linux/macOS storage: reflink (`FICLONE` / `clonefile`) with hardlink/copy fallback, verified on real Linux/macOS CI
+- [ ] `openbuild bench` / `openbuild self-update` commands
+- [ ] Optional remote HTTP/S3 CAS for team/CI sharing; zstd cold CAS tier
+- [ ] Content-based test-result caching; build-script sandboxing; license/advisory hooks

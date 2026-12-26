@@ -1030,14 +1030,13 @@ fn build_unit_metas(
         let weight = if let Some(&ms) = durations.get(&unit_hashes[index]) {
             ms / 1000 + 1
         } else {
-            let bytes = match sizes.get(&unit.package_root) {
-                Some(&bytes) => bytes,
-                None => {
-                    let bytes = rs_source_bytes(&unit.package_root);
-                    sizes.insert(unit.package_root.clone(), bytes);
-                    sizes_dirty = true;
-                    bytes
-                }
+            let bytes = if let Some(&bytes) = sizes.get(&unit.package_root) {
+                bytes
+            } else {
+                let bytes = rs_source_bytes(&unit.package_root);
+                sizes.insert(unit.package_root.clone(), bytes);
+                sizes_dirty = true;
+                bytes
             };
             1 + bytes / 100_000
         };

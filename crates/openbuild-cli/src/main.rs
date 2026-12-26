@@ -4,6 +4,7 @@ mod add;
 mod build;
 mod clean;
 mod clippy;
+mod doc;
 mod doctor;
 mod fetch;
 mod fmt;
@@ -20,6 +21,7 @@ mod test;
 mod timings;
 mod tree;
 mod update;
+mod vendor;
 
 use std::process::ExitCode;
 
@@ -46,6 +48,8 @@ Commands:
   timings   Report prepare, plan and build timings
   doctor    Print environment and workspace diagnostics
   metadata  Print Cargo-compatible machine-readable metadata
+  doc       Build HTML documentation for workspace members
+  vendor    Copy all registry dependency sources into vendor/
   ide       Editor integration (rust-project.json)
 
 Options:
@@ -82,6 +86,8 @@ fn main() -> ExitCode {
         Some("timings") => finish(timings::run(&args[1..])),
         Some("doctor") => finish(doctor::run(&args[1..])),
         Some("metadata") => finish(metadata::run(&args[1..])),
+        Some("doc") => finish(doc::run(&args[1..])),
+        Some("vendor") => finish(vendor::run(&args[1..])),
         Some("ide") => finish(ide::run(&args[1..])),
         Some(other) => {
             eprintln!("error: unrecognized command `{other}`");

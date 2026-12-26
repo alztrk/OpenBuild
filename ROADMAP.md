@@ -56,6 +56,6 @@ repository root. This file tracks the high-level phases and their exit gates.
       on Linux/macOS CI still pending (no Mac runner here)
 - [x] `openbuild self-update` (`--check`, platform asset pick, optional
       sha256 verification, binary swap)
-- [ ] `openbuild bench` command (benchmark script exists; native subcommand pending)
+- [x] `openbuild bench` command (cold into throwaway target dir + warm cycles)
 - [ ] Optional remote HTTP/S3 CAS for team/CI sharing; zstd cold CAS tier
 - [ ] Content-based test-result caching; build-script sandboxing; license/advisory hooks

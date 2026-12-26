@@ -1,6 +1,7 @@
 //! The `openbuild` command-line interface.
 
 mod add;
+mod bench;
 mod build;
 mod clean;
 mod clippy;
@@ -52,6 +53,7 @@ Commands:
   doc       Build HTML documentation for workspace members
   vendor    Copy all registry dependency sources into vendor/
   self-update  Update openbuild from GitHub releases
+  bench       Measure cold and warm build times on this workspace
   ide       Editor integration (rust-project.json)
 
 Options:
@@ -91,6 +93,7 @@ fn main() -> ExitCode {
         Some("doc") => finish(doc::run(&args[1..])),
         Some("vendor") => finish(vendor::run(&args[1..])),
         Some("self-update") => finish(selfupdate::run(&args[1..])),
+        Some("bench") => finish(bench::run(&args[1..])),
         Some("ide") => finish(ide::run(&args[1..])),
         Some(other) => {
             eprintln!("error: unrecognized command `{other}`");

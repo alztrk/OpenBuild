@@ -104,6 +104,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<workspace>/vendor/<name>-<version>`; the build engine prefers vendored
   sources (bypassing the checksum manifest cache) so vendored trees work
   offline and can be patched.
+- `openbuild bench [--release] [--cycles N] [--no-cold]` measures
+  OpenBuild on the current workspace natively: one cold build into a
+  throwaway target directory plus repeated warm prepare+build cycles
+  (median/best). The Cargo head-to-head stays in `scripts/bench.py`.
 - `openbuild self-update [--check]` updates openbuild from GitHub
   releases: picks the platform asset (skipping archives and checksum
   sidecars), verifies an optional `<asset>.sha256` companion, and swaps

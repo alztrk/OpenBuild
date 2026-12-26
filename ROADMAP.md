@@ -51,7 +51,9 @@ repository root. This file tracks the high-level phases and their exit gates.
 - [x] `openbuild doc` (`--open`) via `rustdoc`
 - [x] `openbuild vendor` (vendored sources preferred by the engine)
 - [x] Benchmark kit (`scripts/bench.py`) and OpenTaskbar head-to-head numbers
-- [ ] Linux/macOS storage: reflink (`FICLONE` / `clonefile`) with hardlink/copy fallback, verified on real Linux/macOS CI
+- [ ] Linux/macOS storage: reflink implemented (`FICLONE` / `clonefile`
+      before hardlink/copy, Linux cross-check green); runtime verification
+      on Linux/macOS CI still pending (no Mac runner here)
 - [ ] `openbuild bench` / `openbuild self-update` commands
 - [ ] Optional remote HTTP/S3 CAS for team/CI sharing; zstd cold CAS tier
 - [ ] Content-based test-result caching; build-script sandboxing; license/advisory hooks

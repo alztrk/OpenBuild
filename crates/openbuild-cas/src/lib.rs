@@ -500,9 +500,82 @@ fn temp_path(parent: &Path, stem: &str) -> PathBuf {
     ))
 }
 
+/// Tries a copy-on-write reflink of `source` onto `destination`
+/// (Linux `FICLONE`, macOS `clonefile`); on filesystems without reflink
+/// support (and on Windows, where hardlinks already give the same
+/// zero-copy win on NTFS) this returns `false` and the caller falls back
+/// to hardlink/copy.
+#[cfg(target_os = "linux")]
+fn reflink_file(source: &Path, destination: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    /// `FICLONE` ioctl: clone the source file's extents onto the target.
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+
+    let (Ok(src_c), Ok(dst_c)) = (
+        CString::new(source.as_os_str().as_bytes()),
+        CString::new(destination.as_os_str().as_bytes()),
+    ) else {
+        return false;
+    };
+    // SAFETY: NUL-free C strings borrowed for the syscall duration; fds are
+    // closed on every path and a failed clone removes the partial target.
+    unsafe {
+        let src_fd = libc::open(src_c.as_ptr(), libc::O_RDONLY);
+        if src_fd < 0 {
+            return false;
+        }
+        let dst_fd = libc::open(
+            dst_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+            0o644,
+        );
+        if dst_fd < 0 {
+            libc::close(src_fd);
+            return false;
+        }
+        let cloned = libc::ioctl(dst_fd, FICLONE, src_fd) == 0;
+        libc::close(dst_fd);
+        libc::close(src_fd);
+        if !cloned {
+            let _ = fs::remove_file(destination);
+        }
+        cloned
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn reflink_file(source: &Path, destination: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (Ok(src_c), Ok(dst_c)) = (
+        CString::new(source.as_os_str().as_bytes()),
+        CString::new(destination.as_os_str().as_bytes()),
+    ) else {
+        return false;
+    };
+    // SAFETY: NUL-free C strings borrowed for the syscall duration; a
+    // failed clone may leave a partial target, which is removed.
+    let cloned = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) == 0 };
+    if !cloned {
+        let _ = fs::remove_file(destination);
+    }
+    cloned
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn reflink_file(_source: &Path, _destination: &Path) -> bool {
+    false
+}
+
 fn link_or_copy(source: &Path, destination: &Path) -> Result<(), CasError> {
     if destination.exists() {
         let _ = fs::remove_file(destination);
+    }
+    if reflink_file(source, destination) {
+        return Ok(());
     }
     if fs::hard_link(source, destination).is_ok() {
         return Ok(());

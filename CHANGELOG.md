@@ -104,6 +104,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `<workspace>/vendor/<name>-<version>`; the build engine prefers vendored
   sources (bypassing the checksum manifest cache) so vendored trees work
   offline and can be patched.
+- CAS materialization now prefers copy-on-write reflinks on Unix
+  (Linux `FICLONE`, macOS `clonefile`) before hardlink/copy, so cloned
+  artifacts never share an inode with the blob; the FFI is the workspace's
+  single deliberate `unsafe` boundary, allow-listed only in
+  `openbuild-cas`. Linux cross-checks pass; macOS runtime verification is
+  pending a Mac/CI runner.
 - Official head-to-head on OpenTaskbar (`scripts/bench.py`, release,
   wrapper stripped): cold 210.0s vs Cargo 217.2s (1.03x), warm no-op
   0.42s vs 0.63s (1.48x), warm single-file touch 103.7s vs 109.6s (1.06x),

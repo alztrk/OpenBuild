@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Fingerprint freshness skips per-file stats for inputs that live inside
+  the immutable registry source pool (`~/.openbuild/src/<checksum>/…`):
+  the archive checksum already pins their identity, so only workspace
+  files, build outputs and `OUT_DIR` reads are re-verified. OpenTaskbar
+  no-op scheduler phase ~230ms → ~100ms (total ~240ms → ~105ms).
 - Registry manifest cache is now a single indexed blob
   (`~/.openbuild/cache/manifests/manifests.blob` + `.idx`) decoded with
   `bincode`, so a build opens one file instead of 400+ JSON files and

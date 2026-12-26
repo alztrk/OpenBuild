@@ -828,8 +828,19 @@ pub(crate) fn is_fresh(
         }
     }
 
+    // Registry sources live in the immutable, content-addressed pool
+    // (`.../src/<sha256>/...`): once the archive checksum is in the package
+    // identity, the files under that root cannot change without a different
+    // root path, so their recorded hashes need no per-file stat. Only paths
+    // actually inside that pool root are skipped; anything else (workspace
+    // files, build outputs, `OUT_DIR` reads) is still verified.
+    let pool_root = pool_checksum_for_root(package_root).map(|_| package_root);
+
     for (path, expected_hash) in &saved.inputs {
         let file = Path::new(path);
+        if pool_root.is_some_and(|root| file.starts_with(root)) {
+            continue;
+        }
         if saved
             .input_stamps
             .get(path)

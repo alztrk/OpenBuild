@@ -54,6 +54,8 @@ repository root. This file tracks the high-level phases and their exit gates.
 - [ ] Linux/macOS storage: reflink implemented (`FICLONE` / `clonefile`
       before hardlink/copy, Linux cross-check green); runtime verification
       on Linux/macOS CI still pending (no Mac runner here)
-- [ ] `openbuild bench` / `openbuild self-update` commands
+- [x] `openbuild self-update` (`--check`, platform asset pick, optional
+      sha256 verification, binary swap)
+- [ ] `openbuild bench` command (benchmark script exists; native subcommand pending)
 - [ ] Optional remote HTTP/S3 CAS for team/CI sharing; zstd cold CAS tier
 - [ ] Content-based test-result caching; build-script sandboxing; license/advisory hooks

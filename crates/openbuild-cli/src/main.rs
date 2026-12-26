@@ -17,6 +17,7 @@ mod new;
 mod remove;
 mod run;
 mod scaffold;
+mod selfupdate;
 mod test;
 mod timings;
 mod tree;
@@ -50,6 +51,7 @@ Commands:
   metadata  Print Cargo-compatible machine-readable metadata
   doc       Build HTML documentation for workspace members
   vendor    Copy all registry dependency sources into vendor/
+  self-update  Update openbuild from GitHub releases
   ide       Editor integration (rust-project.json)
 
 Options:
@@ -88,6 +90,7 @@ fn main() -> ExitCode {
         Some("metadata") => finish(metadata::run(&args[1..])),
         Some("doc") => finish(doc::run(&args[1..])),
         Some("vendor") => finish(vendor::run(&args[1..])),
+        Some("self-update") => finish(selfupdate::run(&args[1..])),
         Some("ide") => finish(ide::run(&args[1..])),
         Some(other) => {
             eprintln!("error: unrecognized command `{other}`");
